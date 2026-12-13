@@ -116,7 +116,7 @@ namespace ARSoft.Tools.Net.Dns
 					continue;
 
 #pragma warning disable CS4014
-				Task.Run(() => ProcessConnectionAsync(connection, token), token);
+				Task.Run(() => ProcessConnectionAsync(connection, token));
 #pragma warning restore CS4014
 			}
 		}
@@ -153,10 +153,16 @@ namespace ARSoft.Tools.Net.Dns
 				await ClientConnected.RaiseAsync(this, clientConnectedEventArgs);
 
 				if (clientConnectedEventArgs.RefuseConnect)
+				{
+					connection.TryDispose();
 					return;
+				}
 
 				if (!await connection.InitializeAsync(token))
+				{
+					connection.TryDispose();
 					return;
+				}
 
 				while (connection.CanRead)
 				{
@@ -164,10 +170,13 @@ namespace ARSoft.Tools.Net.Dns
 					var queryPackage = await connection.ReceiveAsync(token);
 
 					if (queryPackage == null)
+					{
+						refCount.Decrement();
 						break;
+					}
 
 #pragma warning disable CS4014
-					Task.Run(() => ProcessRawPackageAsync(connection, queryPackage, refCount, token), token);
+					Task.Run(() => ProcessRawPackageAsync(connection, queryPackage, refCount, token));
 #pragma warning restore CS4014
 				}
 			}
@@ -221,7 +230,8 @@ namespace ARSoft.Tools.Net.Dns
 						foreach (var partialResponse in response.SplitResponse())
 						{
 							responsePackage = partialResponse.Encode(tsigMac, isSubSequentResponse, out newTsigMac);
-							await connection.SendAsync(responsePackage, token);
+							if (!await connection.SendAsync(responsePackage, token))
+								break;
 							isSubSequentResponse = true;
 							tsigMac = newTsigMac;
 						}

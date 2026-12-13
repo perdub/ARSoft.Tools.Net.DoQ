@@ -1,203 +1,868 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace ARSoft.Tools.Net.Dns;
 
+/// <summary>
+///   A client transport using DNS over Dedicated QUIC Connections (DoQ, RFC 9250).
+/// </summary>
+[SupportedOSPlatform("linux")]
+[SupportedOSPlatform("macos")]
+[SupportedOSPlatform("windows")]
 public class QuicClientTransport : IClientTransport
 {
-    private readonly int _port;
-    private readonly QuicClientConnectionOptions _options;
-    private readonly ConcurrentDictionary<IPEndPoint, Lazy<Task<QuicConnection>>> _connectionPool = new();
+	/// <summary>
+	///   The default UDP port for DoQ communication (RFC 9250 Section 4.1.1).
+	/// </summary>
+	public const int DEFAULT_PORT = 853;
 
-    public ushort MaximumAllowedQuerySize => ushort.MaxValue;
-    public bool SupportsReliableTransfer => true;
-    public bool SupportsMulticastTransfer => false;
-    public bool SupportsPooledConnections => true;
+	private static readonly SslApplicationProtocol _doqProtocol = new(DoQMessageHelper.DoqAlpn);
 
-    public QuicClientTransport(SslClientAuthenticationOptions sslOptions, int port = 853)
-    {
-        _port = port;
-        if (sslOptions.ApplicationProtocols == null || !sslOptions.ApplicationProtocols.Contains(new SslApplicationProtocol("doq")))
-        {
-            sslOptions.ApplicationProtocols = new List<SslApplicationProtocol> { new SslApplicationProtocol("doq") };
-        }
+	private readonly int _port;
+	private readonly SslClientAuthenticationOptions _sslOptions;
+	private readonly ConcurrentDictionary<PoolKey, PooledQuicConnection> _connectionPool = new();
+	private readonly CancellationTokenSource _disposeCts = new();
 
-        _options = new QuicClientConnectionOptions
-        {
-            DefaultStreamErrorCode = 0,
-            DefaultCloseErrorCode = 0,
-            MaxInboundBidirectionalStreams = 512,
-            MaxInboundUnidirectionalStreams = 0,
-            ClientAuthenticationOptions = sslOptions
-        };
-    }
+	private int _lastQueryTimeoutMs = 5000;
+	private volatile bool _disposed;
 
-    public async Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
-    {
-        var endpoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
+	public ushort MaximumAllowedQuerySize => ushort.MaxValue;
+	public bool SupportsReliableTransfer => true;
+	public bool SupportsMulticastTransfer => false;
+	public bool SupportsPooledConnections => true;
 
-        var lazyConn = _connectionPool.GetOrAdd(endpoint, ep => new Lazy<Task<QuicConnection>>(() =>
-        {
-            var connOptions = new QuicClientConnectionOptions
-            {
-                DefaultStreamErrorCode = _options.DefaultStreamErrorCode,
-                DefaultCloseErrorCode = _options.DefaultCloseErrorCode,
-                MaxInboundBidirectionalStreams = _options.MaxInboundBidirectionalStreams,
-                MaxInboundUnidirectionalStreams = _options.MaxInboundUnidirectionalStreams,
-                ClientAuthenticationOptions = _options.ClientAuthenticationOptions,
-                RemoteEndPoint = ep // Устанавливаем целевой IP
-            };
-            return QuicConnection.ConnectAsync(connOptions, token).AsTask();
-        }));
+	/// <summary>
+	///   Enables RFC 7830 / RFC 8467 EDNS(0) padding (128-octet blocks) on outbound queries when not TSIG-signed.
+	///   Enabled by default per RFC 9250 Section 5.4.
+	/// </summary>
+	public bool EnablePadding { get; set; } = true;
 
-        try
-        {
-            var connection = await lazyConn.Value;
-            return new QuicClientConnection(this, connection, queryTimeout, endpoint);
-        }
-        catch
-        {
-            _connectionPool.TryRemove(endpoint, out _);
-            return null;
-        }
-    }
+	/// <summary>
+	///   QUIC connection idle timeout advertised by the client (RFC 9250 Section 4.4).
+	/// </summary>
+	public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    public async Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
-    {
-        var endpoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
-        if (_connectionPool.TryGetValue(endpoint, out var lazyConn))
-        {
-            try
-            {
-                var connection = await lazyConn.Value;
-                return new QuicClientConnection(this, connection, 5000, endpoint);
-            }
-            catch
-            {
-                _connectionPool.TryRemove(endpoint, out _);
-            }
-        }
-        return null;
-    }
+	/// <summary>
+	///   Maximum number of unsolicited server RESET_STREAM frames before closing the connection (RFC 9250 Section 4.3.2).
+	/// </summary>
+	public int MaxUnsolicitedStreamResetsPerConnection { get; set; } = 16;
 
-    internal void RemoveFromPool(IPEndPoint endpoint)
-    {
-        _connectionPool.TryRemove(endpoint, out _);
-    }
+	public QuicClientTransport(SslClientAuthenticationOptions sslOptions, int port = DEFAULT_PORT)
+	{
+		if (!QuicConnection.IsSupported)
+			throw new PlatformNotSupportedException("QUIC is not supported on this platform.");
 
-    public void Dispose()
-    {
-        foreach (var connLazy in _connectionPool.Values)
-        {
-            if (connLazy.IsValueCreated && connLazy.Value.IsCompletedSuccessfully)
-            {
-                _ = connLazy.Value.Result.DisposeAsync().AsTask();
-            }
-        }
-        _connectionPool.Clear();
-    }
+		ArgumentNullException.ThrowIfNull(sslOptions);
 
-    private class QuicClientConnection : IClientConnection
-    {
-        private readonly QuicClientTransport _transport;
-        private readonly QuicConnection _connection;
-        private readonly int _queryTimeout;
-        private readonly IPEndPoint _endpoint;
+		if (port == 53)
+			throw new ArgumentOutOfRangeException(nameof(port), port, "DoQ connections MUST NOT use UDP port 53 (RFC 9250 Section 4.1.1).");
 
-        private QuicStream? _stream;
-        private ushort _originalTxId;
+		if (port < 1 || port > ushort.MaxValue)
+			throw new ArgumentOutOfRangeException(nameof(port), port, "Port must be between 1 and 65535.");
 
-        public IClientTransport Transport => _transport;
-        public bool IsFaulty { get; private set; }
+		_port = port;
+		_sslOptions = CloneClientSslOptions(sslOptions);
+	}
 
-        public QuicClientConnection(QuicClientTransport transport, QuicConnection connection, int queryTimeout, IPEndPoint endpoint)
-        {
-            _transport = transport;
-            _connection = connection;
-            _queryTimeout = queryTimeout;
-            _endpoint = endpoint;
-        }
+	private static SslClientAuthenticationOptions CloneClientSslOptions(SslClientAuthenticationOptions source)
+	{
+		var apps = source.ApplicationProtocols;
+		List<SslApplicationProtocol> clonedApps;
+		if (apps == null || apps.Count == 0 || !apps.Contains(_doqProtocol))
+		{
+			clonedApps = new List<SslApplicationProtocol> { _doqProtocol };
+		}
+		else
+		{
+			clonedApps = new List<SslApplicationProtocol>(apps);
+		}
 
-        public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
-        {
-            try
-            {
-                _stream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
-                var data = package.ToArraySegment(true).ToArray();
+		return new SslClientAuthenticationOptions
+		{
+			AllowRenegotiation = source.AllowRenegotiation,
+			AllowTlsResume = source.AllowTlsResume,
+			ApplicationProtocols = clonedApps,
+			CertificateChainPolicy = source.CertificateChainPolicy,
+			CertificateRevocationCheckMode = source.CertificateRevocationCheckMode,
+			CipherSuitesPolicy = source.CipherSuitesPolicy,
+			ClientCertificateContext = source.ClientCertificateContext,
+			ClientCertificates = source.ClientCertificates,
+			EnabledSslProtocols = source.EnabledSslProtocols,
+			EncryptionPolicy = source.EncryptionPolicy,
+			LocalCertificateSelectionCallback = source.LocalCertificateSelectionCallback,
+			RemoteCertificateValidationCallback = source.RemoteCertificateValidationCallback,
+			TargetHost = source.TargetHost
+		};
+	}
 
-                _originalTxId = (ushort)((data[2] << 8) | data[3]);
-                data[2] = 0; data[3] = 0;
+	public async Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
+	{
+		if (_disposed)
+			return null;
 
-                await _stream.WriteAsync(data, token);
-                _stream.CompleteWrites();
-                
-                return true;
-            }
-            catch
-            {
-                MarkFaulty();
-                return false;
-            }
-        }
+		if (endpointInfo.IsMulticast)
+			throw new NotSupportedException("Multicast is not supported on DoQ transports.");
 
-        public async Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
-        {
-            if (_stream == null) return null;
+		int effectiveTimeout = queryTimeout > 0 ? queryTimeout : 5000;
+		Volatile.Write(ref _lastQueryTimeoutMs, effectiveTimeout);
 
-            try
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeoutCts.CancelAfter(_queryTimeout);
+		var remoteEndPoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
+		var key = new PoolKey(remoteEndPoint, endpointInfo.LocalAddress);
 
-                var lengthBuf = new byte[2];
-                await ReadExactAsync(_stream, lengthBuf, timeoutCts.Token);
-                int length = (lengthBuf[0] << 8) | lengthBuf[1];
+		for (int attempt = 0; attempt < 3 && !_disposed; attempt++)
+		{
+			var pooled = _connectionPool.GetOrAdd(key, k => CreatePooledConnection(k, effectiveTimeout));
 
-                var payloadBuf = new byte[length];
-                await ReadExactAsync(_stream, payloadBuf, timeoutCts.Token);
+			if (ShouldEvictBeforeUse(pooled))
+			{
+				EvictFromPool(key, pooled);
+				_ = pooled.CloseAsync(DoQErrorCode.NoError);
+				continue;
+			}
 
-                payloadBuf[0] = (byte)(_originalTxId >> 8);
-                payloadBuf[1] = (byte)(_originalTxId & 0xFF);
+			try
+			{
+				var conn = await pooled.ConnectTask.WaitAsync(token).ConfigureAwait(false);
+				if (conn == null || _disposed || pooled.IsInvalidated)
+				{
+					EvictFromPool(key, pooled);
+					if (conn != null)
+						_ = pooled.CloseAsync(DoQErrorCode.NoError);
 
-                var fullBuf = new byte[length + 2];
-                lengthBuf.CopyTo(fullBuf, 0);
-                payloadBuf.CopyTo(fullBuf, 2);
+					if (pooled.IsProtocolOrFatalFailure)
+						return null;
 
-                return new DnsReceivedRawPackage(fullBuf, _endpoint, (IPEndPoint)_connection.LocalEndPoint);
-            }
-            catch
-            {
-                MarkFaulty();
-                return null;
-            }
-        }
+					if (token.IsCancellationRequested || _disposed)
+						return null;
 
-        private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken token)
-        {
-            int totalRead = 0;
-            while (totalRead < buffer.Length)
-            {
-                int read = await stream.ReadAsync(buffer.AsMemory(totalRead), token);
-                if (read == 0) throw new EndOfStreamException();
-                totalRead += read;
-            }
-        }
+					// Only retry creation if a stale completed connection was invalidated right before WaitAsync
+					if (pooled.ConnectTask.IsCompletedSuccessfully)
+						continue;
 
-        public void RestartIdleTimeout(TimeSpan? timeout) { }
-        public void MarkFaulty() { IsFaulty = true; }
+					return null;
+				}
 
-        public void Dispose()
-        {
-            if (_stream != null)
-            {
-                _ = _stream.DisposeAsync().AsTask(); 
-            }
-        }
-    }
+				return new QuicClientConnection(this, pooled, conn, effectiveTimeout, remoteEndPoint);
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested)
+			{
+				return null;
+			}
+			catch
+			{
+				EvictFromPool(key, pooled);
+				return null;
+			}
+		}
+
+		return null;
+	}
+
+	public async Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
+	{
+		if (_disposed || endpointInfo.IsMulticast)
+			return null;
+
+		var remoteEndPoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
+		var key = new PoolKey(remoteEndPoint, endpointInfo.LocalAddress);
+
+		if (!_connectionPool.TryGetValue(key, out var pooled))
+			return null;
+
+		if (ShouldEvictBeforeUse(pooled))
+		{
+			EvictFromPool(key, pooled);
+			_ = pooled.CloseAsync(DoQErrorCode.NoError);
+			return null;
+		}
+
+		try
+		{
+			var conn = await pooled.ConnectTask.WaitAsync(token).ConfigureAwait(false);
+			if (conn == null || _disposed || pooled.IsInvalidated)
+			{
+				EvictFromPool(key, pooled);
+				if (conn != null)
+					_ = pooled.CloseAsync(DoQErrorCode.NoError);
+				return null;
+			}
+
+			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
+			return new QuicClientConnection(this, pooled, conn, timeoutMs, remoteEndPoint);
+		}
+		catch
+		{
+			EvictFromPool(key, pooled);
+			return null;
+		}
+	}
+
+	private bool ShouldEvictBeforeUse(PooledQuicConnection pooled)
+	{
+		if (pooled.IsInvalidated)
+			return true;
+
+		if (pooled.ConnectTask.IsFaulted || pooled.ConnectTask.IsCanceled)
+			return true;
+
+		if (pooled.ConnectTask.IsCompletedSuccessfully && pooled.ConnectTask.Result == null)
+			return true;
+
+		TimeSpan idle = IdleTimeout;
+		if (idle > TimeSpan.Zero && pooled.ActiveStreamCount == 0)
+		{
+			long thresholdMs = Math.Max(50, (long) (idle.TotalMilliseconds * 0.9));
+			if (pooled.IdleMilliseconds >= thresholdMs)
+				return true;
+		}
+
+		return false;
+	}
+
+	private PooledQuicConnection CreatePooledConnection(PoolKey key, int connectTimeoutMs)
+	{
+		var holder = new PooledQuicConnection(key);
+		holder.StartConnect(async () =>
+		{
+			CancellationTokenSource? connectCts = null;
+			QuicConnection? connection = null;
+			try
+			{
+				connectCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+				if (connectTimeoutMs > 0)
+					connectCts.CancelAfter(connectTimeoutMs);
+
+				var connOptions = new QuicClientConnectionOptions
+				{
+					DefaultStreamErrorCode = (long) DoQErrorCode.RequestCancelled,
+					DefaultCloseErrorCode = (long) DoQErrorCode.NoError,
+					// RFC 9250 Section 3.4 & 4.3.3: server-initiated transactions are prohibited.
+					MaxInboundBidirectionalStreams = 0,
+					MaxInboundUnidirectionalStreams = 0,
+					IdleTimeout = IdleTimeout > TimeSpan.Zero ? IdleTimeout : Timeout.InfiniteTimeSpan,
+					ClientAuthenticationOptions = _sslOptions,
+					RemoteEndPoint = key.RemoteEndPoint
+				};
+
+				if (!key.LocalAddress.Equals(IPAddress.Any) && !key.LocalAddress.Equals(IPAddress.IPv6Any))
+				{
+					connOptions.LocalEndPoint = new IPEndPoint(key.LocalAddress, 0);
+				}
+
+				connection = await QuicConnection.ConnectAsync(connOptions, connectCts.Token).ConfigureAwait(false);
+
+				if (_disposed)
+				{
+					await SafeCloseAndDisposeAsync(connection, DoQErrorCode.NoError).ConfigureAwait(false);
+					return null;
+				}
+
+				// RFC 9250 Section 4.1: negotiated ALPN MUST be "doq"
+				if (connection.NegotiatedApplicationProtocol != _doqProtocol)
+				{
+					holder.IsProtocolOrFatalFailure = true;
+					await SafeCloseAndDisposeAsync(connection, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+					return null;
+				}
+
+				holder.SetConnected(connection);
+				_ = MonitorConnectionAsync(holder, connection);
+				return connection;
+			}
+			catch
+			{
+				if (connection != null)
+					await SafeDisposeAsync(connection).ConfigureAwait(false);
+
+				holder.IsProtocolOrFatalFailure = true;
+				holder.MarkInvalidated();
+				EvictFromPool(key, holder);
+				return null;
+			}
+			finally
+			{
+				connectCts?.Dispose();
+			}
+		});
+
+		return holder;
+	}
+
+	private async Task MonitorConnectionAsync(PooledQuicConnection pooled, QuicConnection connection)
+	{
+		try
+		{
+			while (!_disposed && !pooled.IsInvalidated)
+			{
+				// With MaxInbound*Streams = 0, AcceptInboundStreamAsync blocks until connection closes
+				// or throws if the peer somehow opens a stream or closes the connection.
+				var unexpectedStream = await connection.AcceptInboundStreamAsync(_disposeCts.Token).ConfigureAwait(false);
+				_ = SafeDisposeStreamAsync(unexpectedStream);
+				await AbortPooledConnectionAsync(pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+				break;
+			}
+		}
+		catch (InvalidOperationException)
+		{
+			// Some MsQuic/platform builds disallow AcceptInboundStreamAsync when MaxInbound*Streams == 0;
+			// connection liveness is still handled on SendAsync/ReceiveAsync.
+		}
+		catch
+		{
+			pooled.MarkInvalidated();
+			EvictFromPool(pooled.Key, pooled);
+		}
+	}
+
+	internal void EvictFromPool(PoolKey key, PooledQuicConnection pooled)
+	{
+		_connectionPool.TryRemove(new KeyValuePair<PoolKey, PooledQuicConnection>(key, pooled));
+	}
+
+	internal async Task AbortPooledConnectionAsync(PooledQuicConnection pooled, DoQErrorCode errorCode)
+	{
+		pooled.MarkInvalidated();
+		EvictFromPool(pooled.Key, pooled);
+		await pooled.CloseAsync(errorCode).ConfigureAwait(false);
+	}
+
+	private static async Task SafeCloseAndDisposeAsync(QuicConnection connection, DoQErrorCode errorCode)
+	{
+		try
+		{
+			await connection.CloseAsync((long) errorCode).ConfigureAwait(false);
+		}
+		catch
+		{
+			// ignored
+		}
+
+		await SafeDisposeAsync(connection).ConfigureAwait(false);
+	}
+
+	private static async Task SafeDisposeAsync(QuicConnection connection)
+	{
+		try
+		{
+			await connection.DisposeAsync().ConfigureAwait(false);
+		}
+		catch
+		{
+			// ignored
+		}
+	}
+
+	private static async Task SafeDisposeStreamAsync(QuicStream stream)
+	{
+		try
+		{
+			await stream.DisposeAsync().ConfigureAwait(false);
+		}
+		catch
+		{
+			// ignored
+		}
+	}
+
+	public void Dispose()
+	{
+		if (_disposed)
+			return;
+
+		_disposed = true;
+		_disposeCts.Cancel();
+
+		foreach (var kvp in _connectionPool)
+		{
+			if (_connectionPool.TryRemove(kvp.Key, out var pooled))
+			{
+				_ = pooled.CloseAsync(DoQErrorCode.NoError);
+			}
+		}
+
+		GC.SuppressFinalize(this);
+	}
+
+	internal readonly record struct PoolKey(IPEndPoint RemoteEndPoint, IPAddress LocalAddress);
+
+	internal sealed class PooledQuicConnection
+	{
+		private long _lastActivityTicks = Environment.TickCount64;
+		private int _invalidated;
+		private int _closed;
+		private int _activeStreamCount;
+		private int _unsolicitedResetCount;
+		private QuicConnection? _connection;
+
+		public PoolKey Key { get; }
+		public Task<QuicConnection?> ConnectTask { get; private set; } = null!;
+		public IPEndPoint? LocalEndPoint { get; private set; }
+		public bool IsProtocolOrFatalFailure { get; set; }
+
+		public bool IsInvalidated => Volatile.Read(ref _invalidated) != 0;
+		public int ActiveStreamCount => Volatile.Read(ref _activeStreamCount);
+		public long IdleMilliseconds => Environment.TickCount64 - Volatile.Read(ref _lastActivityTicks);
+
+		public PooledQuicConnection(PoolKey key)
+		{
+			Key = key;
+		}
+
+		public void StartConnect(Func<Task<QuicConnection?>> connectFactory)
+		{
+			ConnectTask = Task.Run(connectFactory);
+		}
+
+		public void SetConnected(QuicConnection connection)
+		{
+			_connection = connection;
+			try
+			{
+				LocalEndPoint = (IPEndPoint) connection.LocalEndPoint;
+			}
+			catch
+			{
+				LocalEndPoint = new IPEndPoint(IPAddress.Any, 0);
+			}
+			TouchActivity();
+		}
+
+		public void TouchActivity()
+		{
+			Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
+		}
+
+		public void IncrementStreams() => Interlocked.Increment(ref _activeStreamCount);
+		public void DecrementStreams() => Interlocked.Decrement(ref _activeStreamCount);
+
+		public int IncrementUnsolicitedResets() => Interlocked.Increment(ref _unsolicitedResetCount);
+		public void ResetUnsolicitedResets() => Interlocked.Exchange(ref _unsolicitedResetCount, 0);
+
+		public void MarkInvalidated()
+		{
+			Interlocked.Exchange(ref _invalidated, 1);
+		}
+
+		public async Task CloseAsync(DoQErrorCode errorCode)
+		{
+			MarkInvalidated();
+			if (Interlocked.Exchange(ref _closed, 1) != 0)
+				return;
+
+			QuicConnection? conn = _connection;
+			if (conn == null)
+			{
+				try
+				{
+					conn = await ConnectTask.ConfigureAwait(false);
+				}
+				catch
+				{
+					return;
+				}
+			}
+
+			if (conn != null)
+				await SafeCloseAndDisposeAsync(conn, errorCode).ConfigureAwait(false);
+		}
+	}
+
+	private sealed class QuicClientConnection : IClientConnection, IPooledReconnectHint
+	{
+		private readonly QuicClientTransport _transport;
+		private readonly PooledQuicConnection _pooled;
+		private readonly QuicConnection _connection;
+		private readonly int _queryTimeout;
+		private readonly IPEndPoint _remoteEndpoint;
+		private readonly IPEndPoint _localEndpoint;
+
+		private QuicStream? _stream;
+		private ushort _originalTxId;
+		private bool _streamRegistered;
+		private bool _streamReadsCompleted;
+		private volatile bool _streamAborted;
+		private volatile bool _protocolError;
+		private bool _receivedAnyXfrChunk;
+		private int _disposed;
+
+		public IClientTransport Transport => _transport;
+		public bool IsFaulty { get; private set; }
+		public bool ShouldReconnectOnFailure => _pooled.IsInvalidated && !_protocolError;
+
+		public QuicClientConnection(
+			QuicClientTransport transport,
+			PooledQuicConnection pooled,
+			QuicConnection connection,
+			int queryTimeout,
+			IPEndPoint remoteEndpoint)
+		{
+			_transport = transport;
+			_pooled = pooled;
+			_connection = connection;
+			_queryTimeout = queryTimeout > 0 ? queryTimeout : 5000;
+			_remoteEndpoint = remoteEndpoint;
+			_localEndpoint = pooled.LocalEndPoint ?? new IPEndPoint(IPAddress.Any, 0);
+		}
+
+		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+		{
+			if (Volatile.Read(ref _disposed) != 0 || _pooled.IsInvalidated)
+			{
+				MarkFaulty();
+				return false;
+			}
+
+			byte[]? wirePacket = DoQMessageHelper.PrepareOutboundFramedPacket(package, isQuery: true, _transport.EnablePadding, out _originalTxId);
+			if (wirePacket == null)
+			{
+				MarkFaulty();
+				return false;
+			}
+
+			CancellationTokenSource? timeoutCts = null;
+			try
+			{
+				timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token, _transport._disposeCts.Token);
+				timeoutCts.CancelAfter(_queryTimeout);
+
+				_stream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, timeoutCts.Token).ConfigureAwait(false);
+				_pooled.IncrementStreams();
+				_streamRegistered = true;
+
+				await _stream.WriteAsync(wirePacket, completeWrites: true, timeoutCts.Token).ConfigureAwait(false);
+				if (_stream.WritesClosed.IsFaulted &&
+				    _stream.WritesClosed.Exception?.InnerException is QuicException wqe &&
+				    wqe.QuicError == QuicError.StreamAborted)
+				{
+					_streamAborted = true;
+					_protocolError = true;
+					await _transport.AbortPooledConnectionAsync(_pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+					MarkFaulty();
+					return false;
+				}
+				return true;
+			}
+			catch (QuicException qe)
+			{
+				await HandleQuicExceptionAsync(qe, isDuringWrite: true).ConfigureAwait(false);
+				MarkFaulty();
+				return false;
+			}
+			catch (ObjectDisposedException)
+			{
+				_pooled.MarkInvalidated();
+				_transport.EvictFromPool(_pooled.Key, _pooled);
+				MarkFaulty();
+				return false;
+			}
+			catch (OperationCanceledException)
+			{
+				AbortCurrentStream(QuicAbortDirection.Both, DoQErrorCode.RequestCancelled);
+				MarkFaulty();
+				return false;
+			}
+			catch
+			{
+				MarkFaulty();
+				return false;
+			}
+			finally
+			{
+				timeoutCts?.Dispose();
+			}
+		}
+
+		public async Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
+		{
+			if (_stream == null || Volatile.Read(ref _disposed) != 0)
+				return null;
+
+			CancellationTokenSource? timeoutCts = null;
+			CancellationTokenSource? readOrStopCts = null;
+			int peerSentStopSending = 0;
+			bool receivedCompleteResponse = false;
+
+			try
+			{
+				timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token, _transport._disposeCts.Token);
+				timeoutCts.CancelAfter(_queryTimeout);
+
+				readOrStopCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
+				var stopCtsRef = readOrStopCts;
+				_ = _stream.WritesClosed.ContinueWith(t =>
+				{
+					if (!_streamAborted && t.IsFaulted && t.Exception?.InnerException is QuicException wqe && wqe.QuicError == QuicError.StreamAborted)
+					{
+						Interlocked.Exchange(ref peerSentStopSending, 1);
+						try { stopCtsRef.Cancel(); } catch { }
+					}
+				}, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+				var readToken = readOrStopCts.Token;
+
+				var lengthBuf = new byte[2];
+				int lengthRead = await ReadAtMostOrExactNoAbortAsync(_stream, lengthBuf, readToken).ConfigureAwait(false);
+				if (lengthRead < 2)
+				{
+					// RFC 9250 Section 4.3.3: premature STREAM FIN before response (or before all expected responses)
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				int length = BinaryPrimitives.ReadUInt16BigEndian(lengthBuf);
+				if (length < DoQMessageHelper.MinimumDnsMessageLength)
+				{
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				var fullBuf = new byte[length + 2];
+				lengthBuf.CopyTo(fullBuf, 0);
+
+				int payloadRead = await ReadAtMostOrExactNoAbortAsync(_stream, fullBuf.AsMemory(2, length), readToken).ConfigureAwait(false);
+				if (payloadRead != length)
+				{
+					// RFC 9250 Section 4.3.3: STREAM FIN before receiving all bytes indicated in 2-octet length
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				// Validate wire DNS structure, Message ID == 0, and absence of edns-tcp-keepalive
+				var validation = DoQMessageHelper.ValidateWireMessage(fullBuf.AsSpan(2), requireZeroMessageId: true);
+				if (!validation.IsValid || validation.HasTcpKeepAlive)
+				{
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				bool expectMoreResponses = false;
+				DnsMessageBase? parsedMessage = null;
+				try
+				{
+					parsedMessage = DnsMessageBase.CreateByFlag(fullBuf.AsSpan(2).ToArray(), null, null);
+				}
+				catch
+				{
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				if (identification.Question?.RecordType is RecordType.Axfr or RecordType.Ixfr)
+				{
+					expectMoreResponses = parsedMessage.IsNextMessageWaiting(_receivedAnyXfrChunk);
+				}
+
+				if (expectMoreResponses)
+				{
+					_receivedAnyXfrChunk = true;
+				}
+				else
+				{
+					// RFC 9250 Section 4.2 & 4.3.3: verify server sent STREAM FIN and no extra responses/bytes
+					receivedCompleteResponse = true;
+					var trailing = new byte[1];
+					int extra = await ReadOnceNoAbortAsync(_stream, trailing, readToken).ConfigureAwait(false);
+					if (extra != 0)
+					{
+						await FailProtocolErrorAsync().ConfigureAwait(false);
+						return null;
+					}
+					_streamReadsCompleted = true;
+				}
+
+				// Restore caller's TransactionID so DnsClientBase / ValidateResponse correlates cleanly
+				BinaryPrimitives.WriteUInt16BigEndian(fullBuf.AsSpan(2, 2), _originalTxId);
+				_pooled.TouchActivity();
+				_pooled.ResetUnsolicitedResets();
+
+				return new DnsReceivedRawPackage(fullBuf, _remoteEndpoint, _localEndpoint);
+			}
+			catch (QuicException qe)
+			{
+				await HandleQuicExceptionAsync(qe, isDuringWrite: false).ConfigureAwait(false);
+				MarkFaulty();
+				return null;
+			}
+			catch (ObjectDisposedException)
+			{
+				_pooled.MarkInvalidated();
+				_transport.EvictFromPool(_pooled.Key, _pooled);
+				MarkFaulty();
+				return null;
+			}
+			catch (OperationCanceledException)
+			{
+				if (Volatile.Read(ref peerSentStopSending) != 0 ||
+				    (receivedCompleteResponse && !token.IsCancellationRequested && !_transport._disposed))
+				{
+					// RFC 9250 Section 4.3.3: server sent STOP_SENDING or failed to send STREAM FIN -> Protocol Error
+					await FailProtocolErrorAsync().ConfigureAwait(false);
+					return null;
+				}
+
+				// RFC 9250 Section 4.3.1: client MUST issue STOP_SENDING with DOQ_REQUEST_CANCELLED (0x3)
+				AbortCurrentStream(QuicAbortDirection.Read, DoQErrorCode.RequestCancelled);
+				MarkFaulty();
+				return null;
+			}
+			catch
+			{
+				MarkFaulty();
+				return null;
+			}
+			finally
+			{
+				readOrStopCts?.Dispose();
+				timeoutCts?.Dispose();
+			}
+		}
+
+		private async Task FailProtocolErrorAsync()
+		{
+			_streamAborted = true;
+			_protocolError = true;
+			MarkFaulty();
+			await _transport.AbortPooledConnectionAsync(_pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+		}
+
+		private async Task HandleQuicExceptionAsync(QuicException qe, bool isDuringWrite)
+		{
+			switch (qe.QuicError)
+			{
+				case QuicError.StreamAborted:
+					_streamAborted = true;
+					// RFC 9250 Section 4.3.3: receiving STOP_SENDING on client write side is a protocol error
+					if (isDuringWrite)
+					{
+						_protocolError = true;
+						await _transport.AbortPooledConnectionAsync(_pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+						break;
+					}
+
+					// Server sent RESET_STREAM (e.g. DOQ_INTERNAL_ERROR 0x1). Normalize unknown codes to UnspecifiedError (0x5).
+					_ = DoQErrorCodeExtensions.Normalize(qe.ApplicationErrorCode ?? (long) DoQErrorCode.UnspecifiedError);
+					int resets = _pooled.IncrementUnsolicitedResets();
+					if (_transport.MaxUnsolicitedStreamResetsPerConnection > 0 && resets >= _transport.MaxUnsolicitedStreamResetsPerConnection)
+					{
+						_protocolError = true;
+						await _transport.AbortPooledConnectionAsync(_pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+					}
+					break;
+
+				case QuicError.OperationAborted:
+					if (_pooled.IsInvalidated || _transport._disposed)
+					{
+						_pooled.MarkInvalidated();
+						_transport.EvictFromPool(_pooled.Key, _pooled);
+					}
+					break;
+
+				default:
+					// Connection-level failure (ConnectionIdle, ConnectionAborted, ConnectionRefused, etc.)
+					_pooled.MarkInvalidated();
+					_transport.EvictFromPool(_pooled.Key, _pooled);
+					break;
+			}
+		}
+
+		private void AbortCurrentStream(QuicAbortDirection direction, DoQErrorCode errorCode)
+		{
+			_streamAborted = true;
+			var stream = _stream;
+			if (stream != null)
+			{
+				try
+				{
+					stream.Abort(direction, (long) errorCode);
+				}
+				catch
+				{
+					// ignored
+				}
+			}
+		}
+
+		private static Task<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+		{
+			Task<int> readTask = stream.ReadAsync(buffer, CancellationToken.None).AsTask();
+			ObserveExceptions(readTask);
+			return readTask.WaitAsync(token);
+		}
+
+		private static async Task<int> ReadAtMostOrExactNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+		{
+			int totalRead = 0;
+			while (totalRead < buffer.Length)
+			{
+				int read = await ReadOnceNoAbortAsync(stream, buffer.Slice(totalRead), token).ConfigureAwait(false);
+				if (read == 0)
+					return totalRead;
+
+				totalRead += read;
+			}
+
+			return totalRead;
+		}
+
+		private static void ObserveExceptions(Task task)
+		{
+			if (task.IsCompleted)
+			{
+				_ = task.Exception;
+				return;
+			}
+
+			_ = task.ContinueWith(
+				static t => _ = t.Exception,
+				CancellationToken.None,
+				TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+				TaskScheduler.Default);
+		}
+
+		public void RestartIdleTimeout(TimeSpan? timeout)
+		{
+			// RFC 9250 Section 5.5.2: edns-tcp-keepalive is ignored/prohibited on DoQ
+		}
+
+		public void MarkFaulty()
+		{
+			IsFaulty = true;
+		}
+
+		public void Dispose()
+		{
+			if (Interlocked.Exchange(ref _disposed, 1) != 0)
+				return;
+
+			var stream = _stream;
+			if (stream != null)
+			{
+				if (!_streamReadsCompleted && !_streamAborted)
+				{
+					try
+					{
+						stream.Abort(QuicAbortDirection.Read, (long) DoQErrorCode.RequestCancelled);
+					}
+					catch
+					{
+						// ignored
+					}
+				}
+
+				if (_streamRegistered)
+					_pooled.DecrementStreams();
+
+				_ = SafeDisposeStreamAsync(stream);
+			}
+		}
+	}
 }

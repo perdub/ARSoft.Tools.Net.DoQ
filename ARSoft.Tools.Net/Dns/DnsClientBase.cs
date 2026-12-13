@@ -32,6 +32,11 @@ using static ARSoft.Tools.Net.Dns.DnsServer;
 
 namespace ARSoft.Tools.Net.Dns
 {
+	internal interface IPooledReconnectHint
+	{
+		bool ShouldReconnectOnFailure { get; }
+	}
+
 	public abstract class DnsClientBase : IDisposable
 	{
 		private class ReceivedMessage<TMessage>
@@ -100,7 +105,7 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			if (IsResponseValidationEnabled)
 			{
-				message.ValidateResponse(response);
+				return message.ValidateResponse(response);
 			}
 
 			return true;
@@ -139,14 +144,21 @@ namespace ARSoft.Tools.Net.Dns
 			var package = PrepareMessage(query, out var tsigKeySelector, out var tsigOriginalMac);
 
 			TMessage? response = null;
+			HashSet<(IClientTransport Transport, DnsClientEndpointInfo Endpoint)>? skipReconnectPairs = null;
 
-			foreach (var connectionTask in GetConnectionTasks(package, query.IsReliableSendingRequested, token))
+			foreach (var attempt in GetConnectionAttempts(package, query.IsReliableSendingRequested))
 			{
+				if (token.IsCancellationRequested)
+					break;
+
+				if (!attempt.IsPooled && skipReconnectPairs != null && skipReconnectPairs.Contains((attempt.Transport, attempt.Endpoint)))
+					continue;
+
 				IClientConnection? connection = null;
 
 				try
 				{
-					connection = await connectionTask;
+					connection = await attempt.ConnectFactory(token);
 
 					if (connection == null)
 						continue;
@@ -160,13 +172,18 @@ namespace ARSoft.Tools.Net.Dns
 						if (receivedMessage.Message.ReturnCode == ReturnCode.ServerFailure)
 						{
 							response = receivedMessage.Message;
+							if (attempt.IsPooled)
+							{
+								skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+								skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
+							}
 							continue;
 						}
 
 						if (!receivedMessage.Message.IsReliableResendingRequested)
 							return receivedMessage.Message;
 
-						var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize <= package.Length && t != connection.Transport);
+						var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize >= package.Length && t != connection.Transport);
 
 						if (resendTransport != null)
 						{
@@ -199,23 +216,36 @@ namespace ARSoft.Tools.Net.Dns
 					else
 					{
 						connection.MarkFaulty();
+						if (attempt.IsPooled && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
+						{
+							skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+							skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
+						}
 					}
 				}
 				catch (Exception e)
 				{
 					Trace.TraceError("Error on dns query: " + e);
 					connection?.MarkFaulty();
+					if (attempt.IsPooled && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
+					{
+						skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+						skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
+					}
 				}
 				finally
 				{
 					connection?.Dispose();
 				}
+
+				if (token.IsCancellationRequested)
+					break;
 			}
 
 			return response;
 		}
 
-		private IEnumerable<Task<IClientConnection?>> GetConnectionTasks(DnsRawPackage package, bool isReliableTransportRequested, CancellationToken token)
+		private IEnumerable<(bool IsPooled, IClientTransport Transport, DnsClientEndpointInfo Endpoint, Func<CancellationToken, Task<IClientConnection?>> ConnectFactory)> GetConnectionAttempts(DnsRawPackage package, bool isReliableTransportRequested)
 		{
 			foreach (var transport in _transports)
 			{
@@ -225,7 +255,9 @@ namespace ARSoft.Tools.Net.Dns
 				{
 					foreach (var endpointInfo in _endpointInfos)
 					{
-						yield return transport.GetPooledConnectionAsync(endpointInfo, token);
+						var t = transport;
+						var ep = endpointInfo;
+						yield return (true, t, ep, ct => t.GetPooledConnectionAsync(ep, ct));
 					}
 				}
 			}
@@ -237,7 +269,9 @@ namespace ARSoft.Tools.Net.Dns
 				{
 					foreach (var endpointInfo in _endpointInfos)
 					{
-						yield return transport.ConnectAsync(endpointInfo, QueryTimeout, token);
+						var t = transport;
+						var ep = endpointInfo;
+						yield return (false, t, ep, ct => t.ConnectAsync(ep, QueryTimeout, ct));
 					}
 				}
 			}
@@ -344,7 +378,7 @@ namespace ARSoft.Tools.Net.Dns
 					if (result.ReturnCode == ReturnCode.ServerFailure)
 						continue;
 
-					var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize <= package.Length && t != connection.Transport);
+					var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize >= package.Length && t != connection.Transport);
 					if (result.IsReliableResendingRequested && resendTransport != null)
 					{
 						ResendParallelMessageAsync(resendTransport, new DnsClientEndpointInfo(false, response.RemoteEndpoint.Address, response.LocalEndpoint.Address), query, package, tsigKeySelector, tsigOriginalMac, results, token).Start();

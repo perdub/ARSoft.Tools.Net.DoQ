@@ -136,6 +136,7 @@ A API documentation can be found at [https://docs.ar-soft.de/arsoft.tools.net](h
 * RFC 8945 - Secret Key Transaction Authentication for DNS (TSIG)
 * RFC 8976 - Message Digest for DNS Zones
 * RFC 9210 - DNS Transport over TCP - Operational Requirements
+* RFC 9250 - DNS over Dedicated QUIC Connections (DoQ)
 * RFC 9373 - EdDSA Value for IPSECKEY
 * draft-vixie-dnsext-dns0x20 - Use of Bit 0x20 in DNS Labels to Improve Transaction Identity
 * draft-sekar-dns-llq - DNS Long-Lived Queries
