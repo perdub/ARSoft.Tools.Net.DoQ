@@ -16,14 +16,17 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 
 namespace ARSoft.Tools.Net.Dns;
 
-public class HttpsClientTransport : IClientTransport
+public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 {
+	private static readonly IPEndPoint _emptyEndPoint = new(IPAddress.None, 0);
 	private readonly HttpClient _client;
 	private readonly Uri _uri;
 
@@ -59,6 +62,9 @@ public class HttpsClientTransport : IClientTransport
 		return Task.FromResult<IClientConnection?>(new HttpsClientConnection(this, _client, _uri));
 	}
 
+	ValueTask<IClientConnection?> IValueTaskClientTransport.ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
+		=> new(new HttpsClientConnection(this, _client, _uri));
+
 	/// <summary>
 	///   Gets connection from the pool
 	/// </summary>
@@ -70,7 +76,10 @@ public class HttpsClientTransport : IClientTransport
 		throw new NotSupportedException();
 	}
 
-	private class HttpsClientConnection : IClientConnection
+	ValueTask<IClientConnection?> IValueTaskClientTransport.GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
+		=> throw new NotSupportedException();
+
+	private class HttpsClientConnection : IClientConnection, IValueTaskClientConnection
 	{
 		private readonly HttpClient _client;
 		private readonly Uri _uri;
@@ -86,34 +95,77 @@ public class HttpsClientTransport : IClientTransport
 			_uri = uri;
 		}
 
-		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
-			var content = new ByteArrayContent(package.ToArraySegment(false).ToArray());
+			var seg = package.ToArraySegment(false);
+			var contentLen = Math.Min(package.Length, seg.Count);
+			using var content = new ByteArrayContent(seg.Array!, seg.Offset, contentLen);
 			content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
 
-			var response = await _client.PostAsync(_uri, content, token);
+			using var response = await _client.PostAsync(_uri, content, token);
 
 			if (!response.IsSuccessStatusCode)
 				return false;
 
-			using var ms = new MemoryStream();
-			ms.WriteByte(0);
-			ms.WriteByte(0);
+			byte[]? buffer = null;
+			try
+			{
+				int payloadLen;
+				if (response.Content.Headers.ContentLength is > 0 and <= ushort.MaxValue)
+				{
+					var expectedLen = (int) response.Content.Headers.ContentLength.Value;
+					buffer = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + expectedLen);
+					using var stream = await response.Content.ReadAsStreamAsync(token);
+					var read = 0;
+					while (read < expectedLen)
+					{
+						var chunk = await stream.ReadAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH + read, expectedLen - read), token);
+						if (chunk == 0)
+							break;
+						read += chunk;
+					}
 
-			await response.Content.CopyToAsync(ms, token);
+					payloadLen = read;
+				}
+				else
+				{
+					using var ms = new MemoryStream();
+					ms.WriteByte(0);
+					ms.WriteByte(0);
 
-			var buffer = ms.ToArray();
-			DnsMessageBase.EncodeUShort(buffer, 0, (ushort) (buffer.Length - 2));
+					await response.Content.CopyToAsync(ms, token);
 
-			_receivedRawPackage = new DnsReceivedRawPackage(buffer, new IPEndPoint(IPAddress.None, 0), new IPEndPoint(IPAddress.None, 0));
-			return true;
+					payloadLen = (int) ms.Length - DnsRawPackage.LENGTH_HEADER_LENGTH;
+					buffer = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + payloadLen);
+					ms.GetBuffer().AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, payloadLen).CopyTo(buffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH));
+				}
+
+				BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLen);
+
+				_receivedRawPackage?.ReturnPooledBuffer();
+				_receivedRawPackage = new DnsReceivedRawPackage(buffer, payloadLen, _emptyEndPoint, _emptyEndPoint, isPooled: true);
+				buffer = null;
+				return true;
+			}
+			catch
+			{
+				if (buffer != null)
+					ArrayPool<byte>.Shared.Return(buffer);
+				throw;
+			}
 		}
 
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
+			=> ReceiveValueTaskAsync(identification, token).AsTask();
+
+		public ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 		{
 			try
 			{
-				return Task.FromResult(_receivedRawPackage);
+				return new ValueTask<DnsReceivedRawPackage?>(_receivedRawPackage);
 			}
 			finally
 			{
@@ -129,6 +181,10 @@ public class HttpsClientTransport : IClientTransport
 			IsFaulty = true;
 		}
 
-		void IDisposable.Dispose() { }
+		void IDisposable.Dispose()
+		{
+			_receivedRawPackage?.ReturnPooledBuffer();
+			_receivedRawPackage = null;
+		}
 	}
 }

@@ -203,9 +203,6 @@ namespace ARSoft.Tools.Net
 			}
 		}
 
-		private static readonly IPAddress _ipv4MulticastNetworkAddress = IPAddress.Parse("224.0.0.0");
-		private static readonly IPAddress _ipv6MulticastNetworkAddress = IPAddress.Parse("FF00::");
-
 		/// <summary>
 		///   Returns a value indicating whether a ip address is a multicast address
 		/// </summary>
@@ -217,12 +214,11 @@ namespace ARSoft.Tools.Net
 
 			if (ipAddress.AddressFamily == AddressFamily.InterNetwork)
 			{
-				return ipAddress.GetNetworkAddress(4).Equals(_ipv4MulticastNetworkAddress);
+				Span<byte> addrBytes = stackalloc byte[4];
+				return ipAddress.TryWriteBytes(addrBytes, out _) && (addrBytes[0] & 0xF0) == 0xE0;
 			}
-			else
-			{
-				return ipAddress.GetNetworkAddress(8).Equals(_ipv6MulticastNetworkAddress);
-			}
+
+			return ipAddress.IsIPv6Multicast;
 		}
 
 		/// <summary>

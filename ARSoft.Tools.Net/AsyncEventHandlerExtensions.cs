@@ -28,9 +28,19 @@ namespace ARSoft.Tools.Net
 			where T : EventArgs
 		{
 			if (eventHandler == null)
-				return Task.FromResult(false);
+				return Task.CompletedTask;
 
-			return Task.WhenAll(eventHandler.GetInvocationList().Cast<AsyncEventHandler<T>>().Select(x => x.Invoke(sender, eventArgs)));
+			if (eventHandler.HasSingleTarget)
+				return eventHandler.Invoke(sender, eventArgs);
+
+			var invocationList = eventHandler.GetInvocationList();
+			var tasks = new Task[invocationList.Length];
+			for (int i = 0; i < invocationList.Length; i++)
+			{
+				tasks[i] = ((AsyncEventHandler<T>) invocationList[i]).Invoke(sender, eventArgs);
+			}
+
+			return Task.WhenAll(tasks);
 		}
 	}
 }

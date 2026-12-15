@@ -20,7 +20,23 @@ namespace ARSoft.Tools.Net
 {
 	internal static class TaskExtensions
 	{
-		public static async Task<T?> WithTimeout<T>(this Task<T> task, int timeout, CancellationToken token = default)
+		public static ValueTask<T?> WithTimeout<T>(this Task<T> task, int timeout, CancellationToken token = default)
+		{
+			if (task.IsCompletedSuccessfully)
+				return new ValueTask<T?>(task.Result);
+
+			return AwaitWithTimeoutAsync(task, timeout, token);
+		}
+
+		public static ValueTask<T?> WithTimeout<T>(this ValueTask<T> task, int timeout, CancellationToken token = default)
+		{
+			if (task.IsCompletedSuccessfully)
+				return new ValueTask<T?>(task.Result);
+
+			return AwaitWithTimeoutAsync(task.AsTask(), timeout, token);
+		}
+
+		private static async ValueTask<T?> AwaitWithTimeoutAsync<T>(Task<T> task, int timeout, CancellationToken token)
 		{
 			try
 			{
@@ -32,7 +48,23 @@ namespace ARSoft.Tools.Net
 			}
 		}
 
-		public static async Task WithTimeout(this Task task, int timeout, CancellationToken token = default)
+		public static ValueTask WithTimeout(this Task task, int timeout, CancellationToken token = default)
+		{
+			if (task.IsCompletedSuccessfully)
+				return ValueTask.CompletedTask;
+
+			return AwaitWithTimeoutAsync(task, timeout, token);
+		}
+
+		public static ValueTask WithTimeout(this ValueTask task, int timeout, CancellationToken token = default)
+		{
+			if (task.IsCompletedSuccessfully)
+				return ValueTask.CompletedTask;
+
+			return AwaitWithTimeoutAsync(task.AsTask(), timeout, token);
+		}
+
+		private static async ValueTask AwaitWithTimeoutAsync(Task task, int timeout, CancellationToken token)
 		{
 			try
 			{

@@ -149,16 +149,26 @@ namespace ARSoft.Tools.Net.Dns
 
 			try
 			{
-				var clientConnectedEventArgs = new ClientConnectedEventArgs(connection.Transport.TransportProtocol, connection.RemoteEndPoint, connection.LocalEndPoint);
-				await ClientConnected.RaiseAsync(this, clientConnectedEventArgs);
-
-				if (clientConnectedEventArgs.RefuseConnect)
+				var clientConnectedHandler = ClientConnected;
+				if (clientConnectedHandler != null)
 				{
-					connection.TryDispose();
-					return;
+					var clientConnectedEventArgs = new ClientConnectedEventArgs(connection.Transport.TransportProtocol, connection.RemoteEndPoint, connection.LocalEndPoint);
+					await clientConnectedHandler.RaiseAsync(this, clientConnectedEventArgs);
+
+					if (clientConnectedEventArgs.RefuseConnect)
+					{
+						connection.TryDispose();
+						return;
+					}
 				}
 
-				if (!await connection.InitializeAsync(token))
+				var vtConn = connection as IValueTaskServerConnection;
+
+				bool initialized = vtConn != null
+					? await vtConn.InitializeValueTaskAsync(token)
+					: await connection.InitializeAsync(token);
+
+				if (!initialized)
 				{
 					connection.TryDispose();
 					return;
@@ -167,7 +177,9 @@ namespace ARSoft.Tools.Net.Dns
 				while (connection.CanRead)
 				{
 					refCount.Increment();
-					var queryPackage = await connection.ReceiveAsync(token);
+					var queryPackage = vtConn != null
+						? await vtConn.ReceiveValueTaskAsync(token)
+						: await connection.ReceiveAsync(token);
 
 					if (queryPackage == null)
 					{
@@ -189,18 +201,31 @@ namespace ARSoft.Tools.Net.Dns
 
 		private async Task ProcessRawPackageAsync(IServerConnection connection, DnsReceivedRawPackage queryPackage, RefCountDispose refCount, CancellationToken token)
 		{
+			var vtConn = connection as IValueTaskServerConnection;
+
 			try
 			{
 				DnsMessageBase query;
 				byte[]? tsigMac;
 				try
 				{
-					query = DnsMessageBase.CreateByFlag(queryPackage.ToArraySegment(false), TsigKeySelector, null);
+					if (queryPackage.PreParsedMessage != null && queryPackage.PreParsedMessage.TSigOptions == null)
+					{
+						query = queryPackage.PreParsedMessage;
+					}
+					else
+					{
+						query = DnsMessageBase.CreateByFlag(queryPackage.ToArraySegment(false), TsigKeySelector, null);
+					}
 					tsigMac = query.TSigOptions?.Mac;
 				}
 				catch (Exception e)
 				{
 					throw new Exception("Error parsing dns query", e);
+				}
+				finally
+				{
+					queryPackage.ReturnPooledBuffer();
 				}
 
 				DnsMessageBase response;
@@ -219,19 +244,43 @@ namespace ARSoft.Tools.Net.Dns
 
 				if (responsePackage.Length <= connection.Transport.DefaultAllowedResponseSize)
 				{
-					await connection.SendAsync(responsePackage, token);
+					try
+					{
+						if (vtConn != null)
+							await vtConn.SendValueTaskAsync(responsePackage, token);
+						else
+							await connection.SendAsync(responsePackage, token);
+					}
+					finally
+					{
+						responsePackage.ReturnPooledBuffer();
+					}
 				}
 				else
 				{
 					if (response.AllowMultipleResponses && connection.Transport.SupportsMultipleResponses)
 					{
+						responsePackage.ReturnPooledBuffer();
 						var isSubSequentResponse = false;
 
 						foreach (var partialResponse in response.SplitResponse())
 						{
 							responsePackage = partialResponse.Encode(tsigMac, isSubSequentResponse, out newTsigMac);
-							if (!await connection.SendAsync(responsePackage, token))
+							bool sent;
+							try
+							{
+								sent = vtConn != null
+									? await vtConn.SendValueTaskAsync(responsePackage, token)
+									: await connection.SendAsync(responsePackage, token);
+							}
+							finally
+							{
+								responsePackage.ReturnPooledBuffer();
+							}
+
+							if (!sent)
 								break;
+
 							isSubSequentResponse = true;
 							tsigMac = newTsigMac;
 						}
@@ -260,6 +309,7 @@ namespace ARSoft.Tools.Net.Dns
 										}
 									}
 
+									responsePackage.ReturnPooledBuffer();
 									responsePackage = message.Encode(tsigMac);
 									continue;
 								}
@@ -280,6 +330,7 @@ namespace ARSoft.Tools.Net.Dns
 
 									message.IsTruncated = true;
 
+									responsePackage.ReturnPooledBuffer();
 									responsePackage = message.Encode(tsigMac);
 									continue;
 								}
@@ -299,6 +350,7 @@ namespace ARSoft.Tools.Net.Dns
 
 									message.IsTruncated = true;
 
+									responsePackage.ReturnPooledBuffer();
 									responsePackage = message.Encode(tsigMac);
 									continue;
 								}
@@ -318,22 +370,44 @@ namespace ARSoft.Tools.Net.Dns
 
 									message.IsTruncated = true;
 
+									responsePackage.ReturnPooledBuffer();
 									responsePackage = message.Encode(tsigMac);
 								}
 							}
 						}
 						#endregion
 
-						await connection.SendAsync(responsePackage, token);
+						try
+						{
+							if (vtConn != null)
+								await vtConn.SendValueTaskAsync(responsePackage, token);
+							else
+								await connection.SendAsync(responsePackage, token);
+						}
+						finally
+						{
+							responsePackage.ReturnPooledBuffer();
+						}
 					}
 					else
 					{
+						responsePackage.ReturnPooledBuffer();
 						OnExceptionThrownAsync(new ArgumentException("The length of the serialized response is greater than 65,535 bytes"));
 
 						response = query.CreateFailureResponse();
 
 						responsePackage = response.Encode(tsigMac, false, out newTsigMac);
-						await connection.SendAsync(responsePackage, token);
+						try
+						{
+							if (vtConn != null)
+								await vtConn.SendValueTaskAsync(responsePackage, token);
+							else
+								await connection.SendAsync(responsePackage, token);
+						}
+						finally
+						{
+							responsePackage.ReturnPooledBuffer();
+						}
 					}
 				}
 
@@ -347,11 +421,12 @@ namespace ARSoft.Tools.Net.Dns
 			}
 			finally
 			{
+				queryPackage.ReturnPooledBuffer();
 				refCount.Decrement();
 			}
 		}
 
-		private async Task<DnsMessageBase> ProcessMessageAsync(DnsMessageBase query, TransportProtocol transportProtocol, IPEndPoint remoteEndpoint)
+		private async ValueTask<DnsMessageBase> ProcessMessageAsync(DnsMessageBase query, TransportProtocol transportProtocol, IPEndPoint remoteEndpoint)
 		{
 			if (query.TSigOptions != null)
 			{

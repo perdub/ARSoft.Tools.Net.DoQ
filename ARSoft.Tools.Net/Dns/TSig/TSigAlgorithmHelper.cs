@@ -24,90 +24,84 @@ namespace ARSoft.Tools.Net.Dns
 	// ReSharper disable once InconsistentNaming
 	internal class TSigAlgorithmHelper
 	{
+		private static readonly DomainName _md5Name = DomainName.Parse("hmac-md5.sig-alg.reg.int");
+		private static readonly DomainName _sha1Name = DomainName.Parse("hmac-sha1");
+		private static readonly DomainName _sha224Name = DomainName.Parse("hmac-sha224");
+		private static readonly DomainName _sha256Name = DomainName.Parse("hmac-sha256");
+		private static readonly DomainName _sha256_128Name = DomainName.Parse("hmac-sha256-128");
+		private static readonly DomainName _sha384Name = DomainName.Parse("hmac-sha384");
+		private static readonly DomainName _sha384_192Name = DomainName.Parse("hmac-sha384-192");
+		private static readonly DomainName _sha512Name = DomainName.Parse("hmac-sha512");
+		private static readonly DomainName _sha512_256Name = DomainName.Parse("hmac-sha512-256");
+		private static readonly DomainName _unknownName = DomainName.Parse("unknown");
+
 		public static DomainName GetDomainName(TSigAlgorithm algorithm)
 		{
-			switch (algorithm)
+			return algorithm switch
 			{
-				case TSigAlgorithm.Md5:
-					return DomainName.Parse("hmac-md5.sig-alg.reg.int");
-				case TSigAlgorithm.Sha1:
-					return DomainName.Parse("hmac-sha1");
-				case TSigAlgorithm.Sha224:
-					return DomainName.Parse("hmac-sha224");
-				case TSigAlgorithm.Sha256:
-					return DomainName.Parse("hmac-sha256");
-				case TSigAlgorithm.Sha256_128:
-					return DomainName.Parse("hmac-sha256-128");
-				case TSigAlgorithm.Sha384:
-					return DomainName.Parse("hmac-sha384");
-				case TSigAlgorithm.Sha384_192:
-					return DomainName.Parse("hmac-sha384-192");
-				case TSigAlgorithm.Sha512:
-					return DomainName.Parse("hmac-sha512");
-				case TSigAlgorithm.Sha512_256:
-					return DomainName.Parse("hmac-sha512-256");
-
-				default:
-					return DomainName.Parse("unknown");
-			}
+				TSigAlgorithm.Md5 => _md5Name,
+				TSigAlgorithm.Sha1 => _sha1Name,
+				TSigAlgorithm.Sha224 => _sha224Name,
+				TSigAlgorithm.Sha256 => _sha256Name,
+				TSigAlgorithm.Sha256_128 => _sha256_128Name,
+				TSigAlgorithm.Sha384 => _sha384Name,
+				TSigAlgorithm.Sha384_192 => _sha384_192Name,
+				TSigAlgorithm.Sha512 => _sha512Name,
+				TSigAlgorithm.Sha512_256 => _sha512_256Name,
+				_ => _unknownName,
+			};
 		}
 
 		public static TSigAlgorithm GetAlgorithmByName(DomainName name)
 		{
-			switch (name.ToString(false).ToLowerInvariant())
-			{
-				case "hmac-md5.sig-alg.reg.int":
-					return TSigAlgorithm.Md5;
-				case "hmac-sha1":
-					return TSigAlgorithm.Sha1;
-				case "hmac-sha224":
-					return TSigAlgorithm.Sha224;
-				case "hmac-sha256":
-					return TSigAlgorithm.Sha256;
-				case "hmac-sha256-128":
-					return TSigAlgorithm.Sha256_128;
-				case "hmac-sha384":
-					return TSigAlgorithm.Sha384;
-				case "hmac-sha384-192":
-					return TSigAlgorithm.Sha384_192;
-				case "hmac-sha512":
-					return TSigAlgorithm.Sha512;
-				case "hmac-sha512-256":
-					return TSigAlgorithm.Sha512_256;
+			if (name.Equals(_sha256Name))
+				return TSigAlgorithm.Sha256;
+			if (name.Equals(_md5Name))
+				return TSigAlgorithm.Md5;
+			if (name.Equals(_sha1Name))
+				return TSigAlgorithm.Sha1;
+			if (name.Equals(_sha512Name))
+				return TSigAlgorithm.Sha512;
+			if (name.Equals(_sha384Name))
+				return TSigAlgorithm.Sha384;
+			if (name.Equals(_sha224Name))
+				return TSigAlgorithm.Sha224;
+			if (name.Equals(_sha256_128Name))
+				return TSigAlgorithm.Sha256_128;
+			if (name.Equals(_sha384_192Name))
+				return TSigAlgorithm.Sha384_192;
+			if (name.Equals(_sha512_256Name))
+				return TSigAlgorithm.Sha512_256;
 
-				default:
-					return TSigAlgorithm.Unknown;
-			}
+			return TSigAlgorithm.Unknown;
 		}
 
 		public static HMac? GetHashAlgorithm(TSigAlgorithm algorithm)
 		{
-			switch (algorithm)
+			return algorithm switch
 			{
-				case TSigAlgorithm.Md5:
-					return new HMac(new MD5Digest());
-				case TSigAlgorithm.Sha1:
-					return new HMac(new Sha1Digest());
-				case TSigAlgorithm.Sha224:
-					return new HMac(new Sha224Digest());
-				case TSigAlgorithm.Sha256:
-				case TSigAlgorithm.Sha256_128:
-					return new HMac(new Sha256Digest());
-				case TSigAlgorithm.Sha384:
-				case TSigAlgorithm.Sha384_192:
-					return new HMac(new Sha256Digest());
-				case TSigAlgorithm.Sha512:
-				case TSigAlgorithm.Sha512_256:
-					return new HMac(new Sha512Digest());
-
-				default:
-					return null;
-			}
+				TSigAlgorithm.Md5 => new HMac(new MD5Digest()),
+				TSigAlgorithm.Sha1 => new HMac(new Sha1Digest()),
+				TSigAlgorithm.Sha224 => new HMac(new Sha224Digest()),
+				TSigAlgorithm.Sha256 or TSigAlgorithm.Sha256_128 => new HMac(new Sha256Digest()),
+				TSigAlgorithm.Sha384 or TSigAlgorithm.Sha384_192 => new HMac(new Sha384Digest()),
+				TSigAlgorithm.Sha512 or TSigAlgorithm.Sha512_256 => new HMac(new Sha512Digest()),
+				_ => null,
+			};
 		}
 
 		internal static int GetMaxHashSize(TSigAlgorithm algorithm)
 		{
-			return GetHashAlgorithm(algorithm)?.GetMacSize() ?? 0;
+			return algorithm switch
+			{
+				TSigAlgorithm.Md5 => 16,
+				TSigAlgorithm.Sha1 => 20,
+				TSigAlgorithm.Sha224 => 28,
+				TSigAlgorithm.Sha256 or TSigAlgorithm.Sha256_128 => 32,
+				TSigAlgorithm.Sha384 or TSigAlgorithm.Sha384_192 => 48,
+				TSigAlgorithm.Sha512 or TSigAlgorithm.Sha512_256 => 64,
+				_ => 0,
+			};
 		}
 	}
 }

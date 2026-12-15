@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -18,7 +19,7 @@ namespace ARSoft.Tools.Net.Dns;
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("macos")]
 [SupportedOSPlatform("windows")]
-public class QuicClientTransport : IClientTransport
+public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 {
 	/// <summary>
 	///   The default UDP port for DoQ communication (RFC 9250 Section 4.1.1).
@@ -104,7 +105,10 @@ public class QuicClientTransport : IClientTransport
 		};
 	}
 
-	public async Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
+	public Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
+		=> ConnectValueTaskAsync(endpointInfo, queryTimeout, token).AsTask();
+
+	public async ValueTask<IClientConnection?> ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
 	{
 		if (_disposed)
 			return null;
@@ -167,24 +171,47 @@ public class QuicClientTransport : IClientTransport
 		return null;
 	}
 
-	public async Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
+	public Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
+		=> GetPooledConnectionValueTaskAsync(endpointInfo, token).AsTask();
+
+	public ValueTask<IClientConnection?> GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
 	{
 		if (_disposed || endpointInfo.IsMulticast)
-			return null;
+			return default;
 
 		var remoteEndPoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
 		var key = new PoolKey(remoteEndPoint, endpointInfo.LocalAddress);
 
 		if (!_connectionPool.TryGetValue(key, out var pooled))
-			return null;
+			return default;
 
 		if (ShouldEvictBeforeUse(pooled))
 		{
 			EvictFromPool(key, pooled);
 			_ = pooled.CloseAsync(DoQErrorCode.NoError);
-			return null;
+			return default;
 		}
 
+		if (pooled.ConnectTask.IsCompletedSuccessfully)
+		{
+			var conn = pooled.ConnectTask.Result;
+			if (conn == null || _disposed || pooled.IsInvalidated)
+			{
+				EvictFromPool(key, pooled);
+				if (conn != null)
+					_ = pooled.CloseAsync(DoQErrorCode.NoError);
+				return default;
+			}
+
+			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
+			return new ValueTask<IClientConnection?>(new QuicClientConnection(this, pooled, conn, timeoutMs, remoteEndPoint));
+		}
+
+		return AwaitPooledConnectionAsync(key, pooled, remoteEndPoint, token);
+	}
+
+	private async ValueTask<IClientConnection?> AwaitPooledConnectionAsync(PoolKey key, PooledQuicConnection pooled, IPEndPoint remoteEndPoint, CancellationToken token)
+	{
 		try
 		{
 			var conn = await pooled.ConnectTask.WaitAsync(token).ConfigureAwait(false);
@@ -476,7 +503,7 @@ public class QuicClientTransport : IClientTransport
 		}
 	}
 
-	private sealed class QuicClientConnection : IClientConnection, IPooledReconnectHint
+	private sealed class QuicClientConnection : IClientConnection, IPooledReconnectHint, IValueTaskClientConnection
 	{
 		private readonly QuicClientTransport _transport;
 		private readonly PooledQuicConnection _pooled;
@@ -513,7 +540,10 @@ public class QuicClientTransport : IClientTransport
 			_localEndpoint = pooled.LocalEndPoint ?? new IPEndPoint(IPAddress.Any, 0);
 		}
 
-		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			if (Volatile.Read(ref _disposed) != 0 || _pooled.IsInvalidated)
 			{
@@ -521,7 +551,7 @@ public class QuicClientTransport : IClientTransport
 				return false;
 			}
 
-			byte[]? wirePacket = DoQMessageHelper.PrepareOutboundFramedPacket(package, isQuery: true, _transport.EnablePadding, out _originalTxId);
+			byte[]? wirePacket = DoQMessageHelper.PrepareOutboundFramedPacketRented(package, isQuery: true, _transport.EnablePadding, out _originalTxId, out int framedLength);
 			if (wirePacket == null)
 			{
 				MarkFaulty();
@@ -538,7 +568,7 @@ public class QuicClientTransport : IClientTransport
 				_pooled.IncrementStreams();
 				_streamRegistered = true;
 
-				await _stream.WriteAsync(wirePacket, completeWrites: true, timeoutCts.Token).ConfigureAwait(false);
+				await _stream.WriteAsync(wirePacket.AsMemory(0, framedLength), completeWrites: true, timeoutCts.Token).ConfigureAwait(false);
 				if (_stream.WritesClosed.IsFaulted &&
 				    _stream.WritesClosed.Exception?.InnerException is QuicException wqe &&
 				    wqe.QuicError == QuicError.StreamAborted)
@@ -577,11 +607,15 @@ public class QuicClientTransport : IClientTransport
 			}
 			finally
 			{
+				ArrayPool<byte>.Shared.Return(wirePacket);
 				timeoutCts?.Dispose();
 			}
 		}
 
-		public async Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
+		public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
+			=> ReceiveValueTaskAsync(identification, token).AsTask();
+
+		public async ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 		{
 			if (_stream == null || Volatile.Read(ref _disposed) != 0)
 				return null;
@@ -590,6 +624,9 @@ public class QuicClientTransport : IClientTransport
 			CancellationTokenSource? readOrStopCts = null;
 			int peerSentStopSending = 0;
 			bool receivedCompleteResponse = false;
+			byte[] scratchBuf = ArrayPool<byte>.Shared.Rent(2);
+			byte[]? fullBuf = null;
+			bool handedOffBuffer = false;
 
 			try
 			{
@@ -609,8 +646,7 @@ public class QuicClientTransport : IClientTransport
 
 				var readToken = readOrStopCts.Token;
 
-				var lengthBuf = new byte[2];
-				int lengthRead = await ReadAtMostOrExactNoAbortAsync(_stream, lengthBuf, readToken).ConfigureAwait(false);
+				int lengthRead = await ReadAtMostOrExactNoAbortAsync(_stream, scratchBuf.AsMemory(0, 2), readToken).ConfigureAwait(false);
 				if (lengthRead < 2)
 				{
 					// RFC 9250 Section 4.3.3: premature STREAM FIN before response (or before all expected responses)
@@ -618,15 +654,16 @@ public class QuicClientTransport : IClientTransport
 					return null;
 				}
 
-				int length = BinaryPrimitives.ReadUInt16BigEndian(lengthBuf);
+				int length = BinaryPrimitives.ReadUInt16BigEndian(scratchBuf.AsSpan(0, 2));
 				if (length < DoQMessageHelper.MinimumDnsMessageLength)
 				{
 					await FailProtocolErrorAsync().ConfigureAwait(false);
 					return null;
 				}
 
-				var fullBuf = new byte[length + 2];
-				lengthBuf.CopyTo(fullBuf, 0);
+				fullBuf = ArrayPool<byte>.Shared.Rent(length + 2);
+				fullBuf[0] = scratchBuf[0];
+				fullBuf[1] = scratchBuf[1];
 
 				int payloadRead = await ReadAtMostOrExactNoAbortAsync(_stream, fullBuf.AsMemory(2, length), readToken).ConfigureAwait(false);
 				if (payloadRead != length)
@@ -637,7 +674,7 @@ public class QuicClientTransport : IClientTransport
 				}
 
 				// Validate wire DNS structure, Message ID == 0, and absence of edns-tcp-keepalive
-				var validation = DoQMessageHelper.ValidateWireMessage(fullBuf.AsSpan(2), requireZeroMessageId: true);
+				var validation = DoQMessageHelper.ValidateWireMessage(fullBuf.AsSpan(2, length), requireZeroMessageId: true);
 				if (!validation.IsValid || validation.HasTcpKeepAlive)
 				{
 					await FailProtocolErrorAsync().ConfigureAwait(false);
@@ -648,7 +685,7 @@ public class QuicClientTransport : IClientTransport
 				DnsMessageBase? parsedMessage = null;
 				try
 				{
-					parsedMessage = DnsMessageBase.CreateByFlag(fullBuf.AsSpan(2).ToArray(), null, null);
+					parsedMessage = DnsMessageBase.CreateByFlag(new ArraySegment<byte>(fullBuf, 2, length), null, null);
 				}
 				catch
 				{
@@ -669,8 +706,7 @@ public class QuicClientTransport : IClientTransport
 				{
 					// RFC 9250 Section 4.2 & 4.3.3: verify server sent STREAM FIN and no extra responses/bytes
 					receivedCompleteResponse = true;
-					var trailing = new byte[1];
-					int extra = await ReadOnceNoAbortAsync(_stream, trailing, readToken).ConfigureAwait(false);
+					int extra = await ReadOnceNoAbortAsync(_stream, scratchBuf.AsMemory(0, 1), readToken).ConfigureAwait(false);
 					if (extra != 0)
 					{
 						await FailProtocolErrorAsync().ConfigureAwait(false);
@@ -681,10 +717,16 @@ public class QuicClientTransport : IClientTransport
 
 				// Restore caller's TransactionID so DnsClientBase / ValidateResponse correlates cleanly
 				BinaryPrimitives.WriteUInt16BigEndian(fullBuf.AsSpan(2, 2), _originalTxId);
+				if (parsedMessage != null)
+					parsedMessage.TransactionID = _originalTxId;
 				_pooled.TouchActivity();
 				_pooled.ResetUnsolicitedResets();
 
-				return new DnsReceivedRawPackage(fullBuf, _remoteEndpoint, _localEndpoint);
+				handedOffBuffer = true;
+				return new DnsReceivedRawPackage(fullBuf, length, _remoteEndpoint, _localEndpoint, isPooled: true)
+				{
+					PreParsedMessage = parsedMessage is { TSigOptions: null } ? parsedMessage : null
+				};
 			}
 			catch (QuicException qe)
 			{
@@ -721,6 +763,9 @@ public class QuicClientTransport : IClientTransport
 			}
 			finally
 			{
+				if (!handedOffBuffer && fullBuf != null)
+					ArrayPool<byte>.Shared.Return(fullBuf);
+				ArrayPool<byte>.Shared.Return(scratchBuf);
 				readOrStopCts?.Dispose();
 				timeoutCts?.Dispose();
 			}
@@ -791,14 +836,18 @@ public class QuicClientTransport : IClientTransport
 			}
 		}
 
-		private static Task<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+		private static ValueTask<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
 		{
-			Task<int> readTask = stream.ReadAsync(buffer, CancellationToken.None).AsTask();
+			ValueTask<int> readVt = stream.ReadAsync(buffer, CancellationToken.None);
+			if (readVt.IsCompleted)
+				return readVt;
+
+			Task<int> readTask = readVt.AsTask();
 			ObserveExceptions(readTask);
-			return readTask.WaitAsync(token);
+			return new ValueTask<int>(readTask.WaitAsync(token));
 		}
 
-		private static async Task<int> ReadAtMostOrExactNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+		private static async ValueTask<int> ReadAtMostOrExactNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
 		{
 			int totalRead = 0;
 			while (totalRead < buffer.Length)

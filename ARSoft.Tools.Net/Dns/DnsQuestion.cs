@@ -40,11 +40,19 @@ public class DnsQuestion : DnsMessageEntryBase, IEquatable<DnsQuestion>
 
 	internal override int MaximumLength => Name.MaximumRecordDataLength + 6;
 
-	internal void Encode(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort> domainNames)
+	internal void Encode(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames)
 	{
 		DnsMessageBase.EncodeDomainName(messageData, ref currentPosition, Name, domainNames, false);
 		DnsMessageBase.EncodeUShort(messageData, ref currentPosition, (ushort) RecordType);
 		DnsMessageBase.EncodeUShort(messageData, ref currentPosition, (ushort) RecordClass);
+	}
+
+	internal static DnsQuestion Parse(ReadOnlySpan<byte> data, ref int currentPosition)
+	{
+		return new DnsQuestion(
+			DnsMessageBase.ParseDomainName(data, ref currentPosition),
+			(RecordType) DnsMessageBase.ParseUShort(data, ref currentPosition),
+			(RecordClass) DnsMessageBase.ParseUShort(data, ref currentPosition));
 	}
 
 	internal static DnsQuestion Parse(IList<byte> data, ref int currentPosition)
@@ -106,7 +114,7 @@ public class DnsQuestion : DnsMessageEntryBase, IEquatable<DnsQuestion>
 	{
 		if (!_hashCode.HasValue)
 		{
-			_hashCode = ToString().GetHashCode();
+			_hashCode = HashCode.Combine(Name.GetHashCode(), RecordType, RecordClass);
 		}
 
 		return _hashCode.Value;

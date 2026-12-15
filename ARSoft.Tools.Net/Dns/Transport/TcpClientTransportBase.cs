@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -68,7 +70,7 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 		}
 	}
 
-	private class TcpClientConnection : IPipelineableClientConnection
+	private class TcpClientConnection : IPipelineableClientConnection, IValueTaskPipelineableClientConnection
 	{
 		private readonly TcpClientTransportBase<TTransport> _transport;
 
@@ -76,6 +78,7 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 		private readonly IPEndPoint _localEndPoint;
 		private readonly TcpClient _client;
 		private readonly Stream _stream;
+		private readonly byte[] _lengthBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
 
 		public TcpClientConnection(TcpClientTransportBase<TTransport> transport, IPEndPoint destinationEndPoint, IPEndPoint localEndPoint, TcpClient client, Stream stream)
 		{
@@ -88,13 +91,16 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 
 		public IClientTransport Transport => _transport;
 
-		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			if (package.Length > 0)
 			{
 				try
 				{
-					await _stream.WriteAsync(package.ToArraySegment(true), token);
+					await _stream.WriteAsync(package.FramedMemory, token);
 				}
 				catch
 				{
@@ -105,51 +111,60 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 			return true;
 		}
 
-		public async Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = new())
+		public Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = new())
+			=> ReceiveSingleValueTaskAsync(token).AsTask();
+
+		public async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token = default)
 		{
-			var buffer = new byte[2];
+			byte[]? buffer = null;
 
 			try
 			{
-				if (!await TryReadAsync(buffer, 0, 2, token))
+				if (!await TryReadAsync(_lengthBuffer.AsMemory(), token))
 				{
 					MarkFaulty();
 					return null;
 				}
 
-				var tmp = 0;
-				int length = DnsMessageBase.ParseUShort(buffer, ref tmp);
+				int length = BinaryPrimitives.ReadUInt16BigEndian(_lengthBuffer);
 
-				buffer = new byte[length + 2];
-				DnsMessageBase.EncodeUShort(buffer, 0, (ushort) length);
+				buffer = ArrayPool<byte>.Shared.Rent(length + DnsRawPackage.LENGTH_HEADER_LENGTH);
+				BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) length);
 
-				if (!await TryReadAsync(buffer, 2, length, token))
+				if (!await TryReadAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, length), token))
 				{
+					ArrayPool<byte>.Shared.Return(buffer);
 					MarkFaulty();
 					return null;
 				}
 
-				return new DnsReceivedRawPackage(buffer, _destinationEndPoint, _localEndPoint);
+				return new DnsReceivedRawPackage(buffer, length, _destinationEndPoint, _localEndPoint, isPooled: true);
 			}
 			catch
 			{
+				if (buffer != null)
+					ArrayPool<byte>.Shared.Return(buffer);
 				MarkFaulty();
 				return null;
 			}
 		}
 
-		private async Task<bool> TryReadAsync(byte[] buffer, int offset, int length, CancellationToken token)
+		private async ValueTask<bool> TryReadAsync(Memory<byte> buffer, CancellationToken token)
 		{
 			var readBytes = 0;
 
-			while (readBytes < length)
+			while (readBytes < buffer.Length)
 			{
 				if (token.IsCancellationRequested || !_client.IsConnected())
 					return false;
 
 				try
 				{
-					readBytes += await _stream.ReadAsync(buffer, offset + readBytes, length - readBytes, token);
+					var chunk = await _stream.ReadAsync(buffer.Slice(readBytes), token);
+					if (chunk == 0)
+						return false;
+
+					readBytes += chunk;
 				}
 				catch
 				{
@@ -160,13 +175,27 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 			return true;
 		}
 
-		public async Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token)
+		public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token)
+			=> ReceiveValueTaskAsync(identification, token).AsTask();
+
+		public async ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 		{
 			DnsReceivedRawPackage? package;
-			while ((package = await ReceiveAsync(token)) != null)
+			while ((package = await ReceiveSingleValueTaskAsync(token)) != null)
 			{
-				if (package.MessageIdentification.Equals(identification))
-					return package;
+				try
+				{
+					if (package.MessageIdentification.Equals(identification))
+						return package;
+				}
+				catch
+				{
+					package.ReturnPooledBuffer();
+					MarkFaulty();
+					return null;
+				}
+
+				package.ReturnPooledBuffer();
 			}
 
 			return null;

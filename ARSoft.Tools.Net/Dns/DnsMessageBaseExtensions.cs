@@ -22,6 +22,16 @@ internal static class DnsMessageBaseExtensions
 {
 	public static TimeSpan? GetEDnsKeepAliveTimeout(this DnsMessageBase message)
 	{
-		return message.EDnsOptions?.Options?.OfType<TcpKeepAliveOption>()?.FirstOrDefault()?.Timeout;
+		var options = message.EDnsOptions?.Options;
+		if (options == null)
+			return null;
+
+		for (int i = 0; i < options.Count; i++)
+		{
+			if (options[i] is TcpKeepAliveOption keepAlive)
+				return keepAlive.Timeout;
+		}
+
+		return null;
 	}
 }

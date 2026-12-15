@@ -72,9 +72,19 @@ namespace ARSoft.Tools.Net
 
 		internal bool IsRoot => _labels.Length == 0;
 
+		private DomainName? _parent;
+
 		internal int MaximumRecordDataLength
 		{
-			get { return LabelCount + _labels.Sum(x => x.Length); }
+			get
+			{
+				int len = _labels.Length;
+				for (int i = 0; i < _labels.Length; i++)
+				{
+					len += _labels[i].Length;
+				}
+				return len;
+			}
 		}
 
 		// ReSharper disable once InconsistentNaming
@@ -106,10 +116,20 @@ namespace ARSoft.Tools.Net
 			if (removeLabels == 0)
 				return this;
 
+			if (removeLabels == LabelCount)
+				return Root;
+
+			if (removeLabels == 1 && _parent != null)
+				return _parent;
+
 			string[] newLabels = new string[LabelCount - removeLabels];
 			Array.Copy(_labels, removeLabels, newLabels, 0, newLabels.Length);
 
-			return new DomainName(newLabels);
+			var parent = new DomainName(newLabels);
+			if (removeLabels == 1)
+				_parent = parent;
+
+			return parent;
 		}
 
 		/// <summary>
@@ -336,7 +356,7 @@ namespace ARSoft.Tools.Net
 			{
 				unchecked
 				{
-					hash = hash * 17 + _labels[i].ToLowerInvariant().GetHashCode();
+					hash = hash * 17 + String.GetHashCode(_labels[i], StringComparison.OrdinalIgnoreCase);
 				}
 			}
 
@@ -415,6 +435,9 @@ namespace ARSoft.Tools.Net
 		/// <returns>true, if the names are equal</returns>
 		public bool Equals(DomainName? other, bool ignoreCase)
 		{
+			if (ReferenceEquals(this, other))
+				return true;
+
 			if (ReferenceEquals(other, null))
 				return false;
 
@@ -448,13 +471,30 @@ namespace ARSoft.Tools.Net
 
 			for (int i = 1; i <= Math.Min(LabelCount, other.LabelCount); i++)
 			{
-				int labelCompare = String.Compare(Labels[LabelCount - i].ToLowerInvariant(), other.Labels[other.LabelCount - i].ToLowerInvariant(), StringComparison.Ordinal);
+				int labelCompare = CompareAsciiLowerOrdinal(Labels[LabelCount - i], other.Labels[other.LabelCount - i]);
 
 				if (labelCompare != 0)
 					return labelCompare;
 			}
 
 			return LabelCount.CompareTo(other.LabelCount);
+		}
+
+		private static int CompareAsciiLowerOrdinal(string left, string right)
+		{
+			int len = Math.Min(left.Length, right.Length);
+			for (int i = 0; i < len; i++)
+			{
+				char lc = left[i];
+				char rc = right[i];
+				if (lc is >= 'A' and <= 'Z') lc = (char) (lc + 0x20);
+				if (rc is >= 'A' and <= 'Z') rc = (char) (rc + 0x20);
+
+				if (lc != rc)
+					return lc - rc;
+			}
+
+			return left.Length - right.Length;
 		}
 	}
 }

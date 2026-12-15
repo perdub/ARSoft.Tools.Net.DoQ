@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -81,92 +83,131 @@ public static class EndpointRouteBuilderExtensions
 	}
 
 	private const string _DOH_CONTENT_TYPE = "application/dns-message";
+	private static readonly IPEndPoint _emptyEndPoint = new(IPAddress.None, 0);
 
 	private static async Task HandleRequestAsync(HttpContext ctx, CancellationToken token, DnsRawPackageDelegate handler)
 	{
 		string? contentType;
-		byte[] content;
+		byte[]? getContent = null;
+		byte[]? postPooled = null;
+		int payloadLength;
 
-		if (ctx.Request.Method == HttpMethod.Get.Method)
+		try
 		{
-			if (!ctx.Request.Query.TryGetValue("dns", out var queryValues) || queryValues.Count != 1)
+			if (ctx.Request.Method == HttpMethod.Get.Method)
 			{
-				await Results.BadRequest().ExecuteAsync(ctx);
+				if (!ctx.Request.Query.TryGetValue("dns", out var queryValues) || queryValues.Count != 1)
+				{
+					await Results.BadRequest().ExecuteAsync(ctx);
+					return;
+				}
+
+				try
+				{
+					var queryText = queryValues[0];
+					if (string.IsNullOrEmpty(queryText))
+					{
+						await Results.BadRequest().ExecuteAsync(ctx);
+						return;
+					}
+
+					var requiredPadding = (4 - queryText.Length % 4) % 4;
+
+					getContent = (queryText + new string('=', requiredPadding)).FromBase64UrlString(2);
+					payloadLength = getContent.Length - DnsRawPackage.LENGTH_HEADER_LENGTH;
+				}
+				catch
+				{
+					await Results.BadRequest().ExecuteAsync(ctx);
+					return;
+				}
+
+				contentType = _DOH_CONTENT_TYPE;
+			}
+			else if (ctx.Request.Method == HttpMethod.Post.Method)
+			{
+				const int maxPostPayload = 510;
+				postPooled = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + maxPostPayload + 1);
+				var read = 0;
+				while (read <= maxPostPayload)
+				{
+					var chunk = await ctx.Request.Body.ReadAsync(postPooled.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH + read, maxPostPayload + 1 - read), token);
+					if (chunk == 0)
+						break;
+					read += chunk;
+				}
+
+				payloadLength = read;
+				contentType = ctx.Request.ContentType;
+			}
+			else
+			{
+				await Results.StatusCode((int) HttpStatusCode.MethodNotAllowed).ExecuteAsync(ctx);
 				return;
 			}
 
+			if (contentType != _DOH_CONTENT_TYPE)
+			{
+				await Results.StatusCode((int) HttpStatusCode.UnsupportedMediaType).ExecuteAsync(ctx);
+				return;
+			}
+
+			if (DnsRawPackage.LENGTH_HEADER_LENGTH + payloadLength > 512)
+			{
+				await Results.StatusCode((int) HttpStatusCode.MethodNotAllowed).ExecuteAsync(ctx);
+				return;
+			}
+
+			var remoteEndpoint = _emptyEndPoint;
+			var localEndpoint = _emptyEndPoint;
+
+			var httpConnectionFeature = ctx.Features.Get<IHttpConnectionFeature>();
+			if (httpConnectionFeature != null)
+			{
+				remoteEndpoint = new IPEndPoint(httpConnectionFeature.RemoteIpAddress ?? IPAddress.None, httpConnectionFeature.RemotePort);
+				localEndpoint = new IPEndPoint(httpConnectionFeature.LocalIpAddress ?? IPAddress.None, httpConnectionFeature.LocalPort);
+			}
+
+			DnsReceivedRawPackage receivedPackage;
+			if (postPooled != null)
+			{
+				BinaryPrimitives.WriteUInt16BigEndian(postPooled.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
+				receivedPackage = new DnsReceivedRawPackage(postPooled, payloadLength, remoteEndpoint, localEndpoint, isPooled: true);
+				postPooled = null;
+			}
+			else
+			{
+				BinaryPrimitives.WriteUInt16BigEndian(getContent.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
+				receivedPackage = new DnsReceivedRawPackage(getContent!, remoteEndpoint, localEndpoint);
+			}
+
+			DnsRawPackage? response = null;
 			try
 			{
-				var queryText = queryValues[0];
+				response = await handler(receivedPackage, ctx, token);
 
-				var requiredPadding = (4 - queryText.Length % 4) % 4;
-
-				content = (queryText + new string('=', requiredPadding)).FromBase64UrlString(2);
+				if (response == null)
+				{
+					await Results.StatusCode((int) HttpStatusCode.InternalServerError).ExecuteAsync(ctx);
+				}
+				else
+				{
+					ctx.Response.ContentType = _DOH_CONTENT_TYPE;
+					ctx.Response.ContentLength = response.Length;
+					ctx.Response.StatusCode = (int) HttpStatusCode.OK;
+					await ctx.Response.Body.WriteAsync(response.PayloadMemory, token);
+				}
 			}
-			catch
+			finally
 			{
-				await Results.BadRequest().ExecuteAsync(ctx);
-				return;
+				receivedPackage.ReturnPooledBuffer();
+				response?.ReturnPooledBuffer();
 			}
-
-			contentType = _DOH_CONTENT_TYPE;
 		}
-		else if (ctx.Request.Method == HttpMethod.Post.Method)
+		finally
 		{
-			using var ms = new MemoryStream();
-
-			ms.WriteByte(0);
-			ms.WriteByte(0);
-
-			await ctx.Request.Body.CopyToAsync(ms, token);
-
-			content = ms.ToArray();
-
-			contentType = ctx.Request.ContentType;
-		}
-		else
-		{
-			await Results.StatusCode((int) HttpStatusCode.MethodNotAllowed).ExecuteAsync(ctx);
-			return;
-		}
-
-		if (contentType != _DOH_CONTENT_TYPE)
-		{
-			await Results.StatusCode((int) HttpStatusCode.UnsupportedMediaType).ExecuteAsync(ctx);
-			return;
-		}
-
-		if (content.Length > 512)
-		{
-			await Results.StatusCode((int) HttpStatusCode.MethodNotAllowed).ExecuteAsync(ctx);
-			return;
-		}
-
-		var remoteEndpoint = new IPEndPoint(IPAddress.None, 0);
-		var localEndpoint = new IPEndPoint(IPAddress.None, 0);
-
-		var httpConnectionFeature = ctx.Features.Get<IHttpConnectionFeature>();
-		if (httpConnectionFeature != null)
-		{
-			remoteEndpoint = new IPEndPoint(httpConnectionFeature.RemoteIpAddress ?? IPAddress.None, httpConnectionFeature.RemotePort);
-			localEndpoint = new IPEndPoint(httpConnectionFeature.LocalIpAddress ?? IPAddress.None, httpConnectionFeature.LocalPort);
-		}
-
-		DnsMessageBase.EncodeUShort(content, 0, (ushort) (content.Length - 2));
-		var receivedPackage = new DnsReceivedRawPackage(content, remoteEndpoint, localEndpoint);
-
-		var response = await handler(receivedPackage, ctx, token);
-
-		if (response == null)
-		{
-			await Results.StatusCode((int) HttpStatusCode.InternalServerError).ExecuteAsync(ctx);
-		}
-		else
-		{
-			ctx.Response.ContentType = _DOH_CONTENT_TYPE;
-			ctx.Response.ContentLength = response.Length;
-			ctx.Response.StatusCode = (int) HttpStatusCode.OK;
-			await ctx.Response.Body.WriteAsync(response.ToArraySegment(false), token);
+			if (postPooled != null)
+				ArrayPool<byte>.Shared.Return(postPooled);
 		}
 	}
 }

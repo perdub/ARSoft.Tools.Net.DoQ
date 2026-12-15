@@ -74,8 +74,29 @@ namespace ARSoft.Tools.Net.Dns
 			       && (Question == null || other.Question == null || Question.Equals(other.Question));
 		}
 
+		internal static DnsMessageIdentification Parse(ReadOnlySpan<byte> data)
+		{
+			var pos = 0;
+			var transactionID = DnsMessageBase.ParseUShort(data, ref pos);
+
+			pos = 4;
+			var queryCount = DnsMessageBase.ParseUShort(data, ref pos);
+
+			if (queryCount == 0)
+				return new DnsMessageIdentification(transactionID, null);
+
+			pos = 12;
+			return new DnsMessageIdentification(transactionID, DnsQuestion.Parse(data, ref pos));
+		}
+
 		internal static DnsMessageIdentification Parse(IList<byte> data)
 		{
+			if (data is byte[] byteArray)
+				return Parse(byteArray.AsSpan());
+
+			if (data is ArraySegment<byte> arraySegment)
+				return Parse(arraySegment.AsSpan());
+
 			var pos = 0;
 			var transactionID = DnsMessageBase.ParseUShort(data, ref pos);
 

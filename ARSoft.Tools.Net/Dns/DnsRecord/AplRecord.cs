@@ -187,10 +187,6 @@ namespace ARSoft.Tools.Net.Dns
 				DnsMessageBase.EncodeUShort(messageData, ref currentPosition, (ushort) addressPrefix.AddressFamily);
 				messageData[currentPosition++] = addressPrefix.Prefix;
 
-				// no increment of position pointer, just set 1 bit
-				if (addressPrefix.IsNegated)
-					messageData[currentPosition] = 128;
-
 				byte[] addressData = addressPrefix.Address.GetNetworkAddress(addressPrefix.Prefix).GetAddressBytes();
 				int length = addressData.Length;
 				for (; length > 0; length--)
@@ -199,7 +195,7 @@ namespace ARSoft.Tools.Net.Dns
 						break;
 				}
 
-				messageData[currentPosition++] |= (byte) length;
+				messageData[currentPosition++] = (byte) ((addressPrefix.IsNegated ? 128 : 0) | length);
 				DnsMessageBase.EncodeByteArray(messageData, ref currentPosition, addressData, length);
 			}
 		}

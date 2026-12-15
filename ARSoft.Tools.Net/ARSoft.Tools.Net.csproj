@@ -42,6 +42,9 @@
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>ARSoft.Tools.Net.Tests</_Parameter1>
     </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>ARSoft.Tools.Net.Benchmarks</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
   <ItemGroup Condition="Exists('..\..\arsoft.pfx')">
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">

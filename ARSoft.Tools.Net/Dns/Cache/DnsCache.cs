@@ -31,7 +31,7 @@ namespace ARSoft.Tools.Net.Dns
 
 	internal class DnsCache
 	{
-		private class CacheKey
+		private readonly struct CacheKey : IEquatable<CacheKey>
 		{
 			private readonly DomainName _name;
 			private readonly RecordClass _recordClass;
@@ -47,20 +47,19 @@ namespace ARSoft.Tools.Net.Dns
 				_hashCode = name.GetHashCode() ^ (7 * (int) recordType) ^ (11 * (int) recordClass);
 			}
 
-
 			public override int GetHashCode()
 			{
 				return _hashCode;
 			}
 
+			public bool Equals(CacheKey other)
+			{
+				return (_recordType == other._recordType) && (_recordClass == other._recordClass) && (_name.Equals(other._name));
+			}
+
 			public override bool Equals(object? obj)
 			{
-				CacheKey? other = obj as CacheKey;
-
-				if (other == null)
-					return false;
-
-				return (_recordType == other._recordType) && (_recordClass == other._recordClass) && (_name.Equals(other._name));
+				return obj is CacheKey other && Equals(other);
 			}
 
 			public override string ToString()
@@ -102,33 +101,16 @@ namespace ARSoft.Tools.Net.Dns
 		public bool TryGetRecords<TRecord>(DomainName name, RecordType recordType, RecordClass recordClass, out List<TRecord>? records)
 			where TRecord : DnsRecordBase
 		{
-			CacheKey key = new CacheKey(name, recordType, recordClass);
-			DateTime utcNow = DateTime.UtcNow;
+			return TryGetRecordsCore<TRecord, List<TRecord>>(name, recordType, recordClass, out records, out _);
+		}
 
-			CacheValue? cacheValue;
-			if (_cache.TryGetValue(key, out cacheValue))
+		public bool TryGetRecords<TRecord>(DomainName name, RecordType recordType, RecordClass recordClass, out DnsCacheRecordList<TRecord>? records)
+			where TRecord : DnsRecordBase
+		{
+			if (TryGetRecordsCore<TRecord, DnsCacheRecordList<TRecord>>(name, recordType, recordClass, out var result, out var validationResult))
 			{
-				if (cacheValue.ExpireDateUtc < utcNow)
-				{
-					_cache.TryRemove(key, out cacheValue);
-					records = null;
-					return false;
-				}
-
-				int ttl = (int) (cacheValue.ExpireDateUtc - utcNow).TotalSeconds;
-
-				records = new List<TRecord>();
-
-				records.AddRange(cacheValue
-					.Records
-					.OfType<TRecord>()
-					.Select(x =>
-					{
-						TRecord record = x.Clone<TRecord>();
-						record.TimeToLive = ttl;
-						return record;
-					}));
-
+				result!.ValidationResult = validationResult;
+				records = result;
 				return true;
 			}
 
@@ -136,42 +118,46 @@ namespace ARSoft.Tools.Net.Dns
 			return false;
 		}
 
-		public bool TryGetRecords<TRecord>(DomainName name, RecordType recordType, RecordClass recordClass, out DnsCacheRecordList<TRecord>? records)
+		private bool TryGetRecordsCore<TRecord, TList>(DomainName name, RecordType recordType, RecordClass recordClass, out TList? records, out DnsSecValidationResult validationResult)
 			where TRecord : DnsRecordBase
+			where TList : List<TRecord>, new()
 		{
 			CacheKey key = new CacheKey(name, recordType, recordClass);
 			DateTime utcNow = DateTime.UtcNow;
 
-			CacheValue? cacheValue;
-			if (_cache.TryGetValue(key, out cacheValue))
+			if (_cache.TryGetValue(key, out CacheValue? cacheValue))
 			{
 				if (cacheValue.ExpireDateUtc < utcNow)
 				{
-					_cache.TryRemove(key, out cacheValue);
+					_cache.TryRemove(key, out _);
 					records = null;
+					validationResult = default;
 					return false;
 				}
 
 				int ttl = (int) (cacheValue.ExpireDateUtc - utcNow).TotalSeconds;
+				var source = cacheValue.Records;
+				var list = new TList();
+				if (source.Count > 0)
+					list.EnsureCapacity(source.Count);
 
-				records = new DnsCacheRecordList<TRecord>();
-
-				records.AddRange(cacheValue
-					.Records
-					.OfType<TRecord>()
-					.Select(x =>
+				for (int i = 0; i < source.Count; i++)
+				{
+					if (source[i] is TRecord typed)
 					{
-						TRecord record = x.Clone<TRecord>();
+						TRecord record = typed.Clone<TRecord>();
 						record.TimeToLive = ttl;
-						return record;
-					}));
+						list.Add(record);
+					}
+				}
 
-				records.ValidationResult = cacheValue.Records.ValidationResult;
-
+				records = list;
+				validationResult = source.ValidationResult;
 				return true;
 			}
 
 			records = null;
+			validationResult = default;
 			return false;
 		}
 

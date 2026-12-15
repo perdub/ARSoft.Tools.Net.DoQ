@@ -31,6 +31,11 @@ namespace ARSoft.Tools.Net.Dns
 	[JsonConverter(typeof(Rfc8427JsonConverter<DnsMessage>))]
 	public class DnsMessage : DnsRecordMessageBase
 	{
+		public DnsMessage()
+			: base() { }
+
+		internal DnsMessage(bool initializeTransactionId)
+			: base(initializeTransactionId) { }
 		/// <summary>
 		///   Parses a the contents of a byte array as DnsMessage
 		/// </summary>
@@ -160,7 +165,7 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns>A new instance of the DnsMessage as response to the current instance</returns>
 		public DnsMessage CreateResponseInstance()
 		{
-			DnsMessage result = new DnsMessage()
+			DnsMessage result = new DnsMessage(initializeTransactionId: false)
 			{
 				TransactionID = TransactionID,
 				IsEDnsEnabled = IsEDnsEnabled,
@@ -169,8 +174,12 @@ namespace ARSoft.Tools.Net.Dns
 				IsRecursionDesired = IsRecursionDesired,
 				IsCheckingDisabled = IsCheckingDisabled,
 				IsDnsSecOk = IsDnsSecOk,
-				Questions = new List<DnsQuestion>(Questions),
 			};
+
+			if (Questions.Count > 0)
+			{
+				result.Questions.AddRange(Questions);
+			}
 
 			if (IsEDnsEnabled)
 			{

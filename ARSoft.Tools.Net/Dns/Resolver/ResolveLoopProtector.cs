@@ -22,27 +22,25 @@ internal class ResolveLoopProtector
 {
 	private readonly HashSet<DnsQuestion> _chain = new();
 
-	public IDisposable AddOrThrow(DomainName name, RecordType recordType, RecordClass recordClass)
+	public Scope AddOrThrow(DomainName name, RecordType recordType, RecordClass recordClass)
 	{
 		var question = new DnsQuestion(name, recordType, recordClass);
 
-		if (_chain.Contains(question))
+		if (!_chain.Add(question))
 			throw new Exception("DNS Resolve loop detected");
 
-		return new Disposable(_chain, question);
+		return new Scope(_chain, question);
 	}
 
-	private class Disposable : IDisposable
+	public readonly struct Scope : IDisposable
 	{
 		private readonly HashSet<DnsQuestion> _chain;
 		private readonly DnsQuestion _question;
 
-		public Disposable(HashSet<DnsQuestion> chain, DnsQuestion question)
+		public Scope(HashSet<DnsQuestion> chain, DnsQuestion question)
 		{
 			_chain = chain;
 			_question = question;
-
-			_chain.Add(question);
 		}
 
 		public void Dispose()

@@ -88,7 +88,7 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			_ = name ?? throw new ArgumentNullException(nameof(name), "Name must be provided");
 
-			DnsMessage message = new DnsMessage() { IsQuery = true, OperationCode = OperationCode.Query, IsRecursionDesired = true, IsEDnsEnabled = true };
+			DnsMessage message = new DnsMessage() { IsQuery = true, OperationCode = OperationCode.Query };
 
 			options ??= DnsQueryOptions.DefaultQueryOptions;
 
@@ -116,7 +116,7 @@ namespace ARSoft.Tools.Net.Dns
 
 			options ??= DnsQueryOptions.DefaultQueryOptions;
 
-			var message = new DnsMessage { IsQuery = true, OperationCode = OperationCode.Query, IsRecursionDesired = true, IsEDnsEnabled = true };
+			var message = new DnsMessage { IsQuery = true, OperationCode = OperationCode.Query };
 
 			message.IsRecursionDesired = options.IsRecursionDesired;
 			message.IsCheckingDisabled = options.IsCheckingDisabled;

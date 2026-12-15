@@ -109,23 +109,32 @@ namespace ARSoft.Tools.Net.Dns
 			       + " " + String.Join(" ", Ports.Select(port => port.ToString()));
 		}
 
-		protected internal override int MaximumRecordDataLength => 5 + Ports.Max() / 8 + 1;
+		protected internal override int MaximumRecordDataLength => 5 + (Ports.Count == 0 ? 1 : Ports.Max() / 8 + 1);
 
 		protected internal override void EncodeRecordData(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 		{
-			DnsMessageBase.EncodeByteArray(messageData, ref currentPosition, Address.GetAddressBytes());
+			Span<byte> addrBytes = stackalloc byte[4];
+			Address.TryWriteBytes(addrBytes, out _);
+			DnsMessageBase.EncodeByteSpan(messageData, ref currentPosition, addrBytes);
 			messageData[currentPosition++] = (byte) Protocol;
 
-			foreach (ushort port in Ports)
+			int bitmapLength = Ports.Count == 0 ? 0 : Ports.Max() / 8 + 1;
+			if (bitmapLength > 0)
 			{
-				int octetPosition = port / 8 + currentPosition;
-				int bitPos = port % 8;
-				byte octet = messageData[octetPosition];
-				octet |= (byte) (1 << Math.Abs(bitPos - 7));
-				messageData[octetPosition] = octet;
-			}
+				for (int i = 0; i < bitmapLength; i++)
+					messageData[currentPosition + i] = 0;
 
-			currentPosition += Ports.Max() / 8 + 1;
+				foreach (ushort port in Ports)
+				{
+					int octetPosition = port / 8 + currentPosition;
+					int bitPos = port % 8;
+					byte octet = messageData[octetPosition];
+					octet |= (byte) (1 << Math.Abs(bitPos - 7));
+					messageData[octetPosition] = octet;
+				}
+
+				currentPosition += bitmapLength;
+			}
 		}
 	}
 }

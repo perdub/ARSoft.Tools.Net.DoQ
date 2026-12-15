@@ -36,6 +36,12 @@ namespace ARSoft.Tools.Net.Dns
 			public readonly ResolveLoopProtector LoopProtector = new();
 		}
 
+		private static readonly DnsQueryOptions _recursiveQueryOptions = new()
+		{
+			IsRecursionDesired = false,
+			EDnsOptions = DnsQueryOptions.DefaultQueryOptions.EDnsOptions
+		};
+
 		private DnsCache _cache = new DnsCache();
 		private NameserverCache _nameserverCache = new NameserverCache();
 		private IClientTransport[] _transports = { new TcpClientTransport(), new UdpClientTransport() };
@@ -125,11 +131,7 @@ namespace ARSoft.Tools.Net.Dns
 				{
 					IsResponseValidationEnabled = IsResponseValidationEnabled,
 					Is0x20ValidationEnabled = Is0x20ValidationEnabled
-				}.ResolveAsync(name, recordType, recordClass, new DnsQueryOptions()
-				{
-					IsRecursionDesired = false,
-					EDnsOptions = DnsQueryOptions.DefaultQueryOptions.EDnsOptions
-				}, token);
+				}.ResolveAsync(name, recordType, recordClass, _recursiveQueryOptions, token);
 
 				if ((msg != null) && ((msg.ReturnCode == ReturnCode.NoError) || (msg.ReturnCode == ReturnCode.NxDomain)))
 				{
@@ -264,19 +266,48 @@ namespace ARSoft.Tools.Net.Dns
 
 		private IEnumerable<IPAddress> GetBestNameservers(DomainName name)
 		{
-			var rnd = new Random();
-
 			while (name.LabelCount > 0)
 			{
 				if (_nameserverCache.TryGetAddresses(name, out var cachedAddresses))
 				{
-					return cachedAddresses!.OrderBy(x => x.AddressFamily == AddressFamily.InterNetworkV6 ? 0 : 1).ThenBy(x => rnd.Next());
+					return ShufflePreferIPv6(cachedAddresses!);
 				}
 
 				name = name.GetParentName();
 			}
 
-			return _resolverHintStore.RootServers.OrderBy(x => x.AddressFamily == AddressFamily.InterNetworkV6 ? 0 : 1).ThenBy(x => rnd.Next());
+			return ShufflePreferIPv6(_resolverHintStore.RootServers);
+		}
+
+		private static List<IPAddress> ShufflePreferIPv6(IReadOnlyCollection<IPAddress> addresses)
+		{
+			var result = new List<IPAddress>(addresses.Count);
+			int v6Count = 0;
+			foreach (var addr in addresses)
+			{
+				if (addr.AddressFamily == AddressFamily.InterNetworkV6)
+				{
+					result.Insert(v6Count++, addr);
+				}
+				else
+				{
+					result.Add(addr);
+				}
+			}
+
+			var rnd = Random.Shared;
+			for (int i = v6Count - 1; i > 0; i--)
+			{
+				int j = rnd.Next(i + 1);
+				(result[i], result[j]) = (result[j], result[i]);
+			}
+			for (int i = result.Count - 1; i > v6Count; i--)
+			{
+				int j = rnd.Next(v6Count, i + 1);
+				(result[i], result[j]) = (result[j], result[i]);
+			}
+
+			return result;
 		}
 
 		void IDisposable.Dispose()

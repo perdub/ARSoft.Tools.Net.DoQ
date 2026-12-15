@@ -213,7 +213,12 @@ namespace ARSoft.Tools.Net.Dns
 				}
 				else
 				{
-					return Options.Sum(option => option.DataLength + 4);
+					int total = 0;
+					for (int i = 0; i < Options.Count; i++)
+					{
+						total += Options[i].DataLength + 4;
+					}
+					return total;
 				}
 			}
 		}

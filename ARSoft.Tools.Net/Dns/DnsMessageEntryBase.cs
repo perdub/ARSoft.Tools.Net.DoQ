@@ -74,7 +74,7 @@ public abstract class DnsMessageEntryBase : IEquatable<DnsMessageEntryBase>
 	{
 		if (!_hashCode.HasValue)
 		{
-			_hashCode = ToString().GetHashCode();
+			_hashCode = HashCode.Combine(Name.GetHashCode(), RecordType, RecordClass);
 		}
 
 		return _hashCode.Value;

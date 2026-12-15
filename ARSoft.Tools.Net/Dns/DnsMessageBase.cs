@@ -16,7 +16,11 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -38,7 +42,8 @@ namespace ARSoft.Tools.Net.Dns
 	[JsonConverter(typeof(Rfc8427JsonConverter<DnsMessageBase>))]
 	public abstract class DnsMessageBase
 	{
-		private static readonly SecureRandom _secureRandom = new SecureRandom(new CryptoApiRandomGenerator());
+		[ThreadStatic]
+		private static Dictionary<DomainName, ushort>? _compressionDictionary;
 
 		protected ushort Flags;
 
@@ -57,7 +62,18 @@ namespace ARSoft.Tools.Net.Dns
 		/// <summary>
 		///   Gets or sets the transaction identifier (ID) of the message
 		/// </summary>
-		public ushort TransactionID { get; set; } = (ushort) _secureRandom.Next(1, 0xffff);
+		public ushort TransactionID { get; set; }
+
+		protected DnsMessageBase()
+			: this(initializeTransactionId: true) { }
+
+		private protected DnsMessageBase(bool initializeTransactionId)
+		{
+			if (initializeTransactionId)
+			{
+				TransactionID = (ushort) RandomNumberGenerator.GetInt32(1, 0xffff);
+			}
+		}
 
 		/// <summary>
 		///   Gets or sets the query (QR) flag
@@ -234,21 +250,41 @@ namespace ARSoft.Tools.Net.Dns
 		#endregion
 
 		#region EDNS
+		private int FindOptRecordIndex()
+		{
+			var records = AdditionalRecords;
+			if (records == null)
+				return -1;
+
+			for (int i = 0; i < records.Count; i++)
+			{
+				if (records[i].RecordType == RecordType.Opt)
+					return i;
+			}
+
+			return -1;
+		}
+
 		/// <summary>
 		///   Enables or disables EDNS
 		/// </summary>
 		public bool IsEDnsEnabled
 		{
-			get => AdditionalRecords.Any(record => (record.RecordType == RecordType.Opt));
+			get => FindOptRecordIndex() >= 0;
 			set
 			{
-				if (value && !IsEDnsEnabled)
+				if (value)
 				{
-					AdditionalRecords.Add(new OptRecord());
+					if (FindOptRecordIndex() < 0)
+						AdditionalRecords.Add(new OptRecord());
 				}
-				else if (!value && IsEDnsEnabled)
+				else
 				{
-					AdditionalRecords.RemoveAll(record => (record.RecordType == RecordType.Opt));
+					for (int i = AdditionalRecords.Count - 1; i >= 0; i--)
+					{
+						if (AdditionalRecords[i].RecordType == RecordType.Opt)
+							AdditionalRecords.RemoveAt(i);
+					}
 				}
 			}
 		}
@@ -258,21 +294,28 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public OptRecord? EDnsOptions
 		{
-			get => (OptRecord?) AdditionalRecords?.Find(record => (record.RecordType == RecordType.Opt));
+			get
+			{
+				int idx = FindOptRecordIndex();
+				return idx >= 0 ? (OptRecord) AdditionalRecords[idx] : null;
+			}
 			set
 			{
 				if (value == null)
 				{
 					IsEDnsEnabled = false;
 				}
-				else if (IsEDnsEnabled)
-				{
-					var pos = AdditionalRecords.FindIndex(record => (record.RecordType == RecordType.Opt));
-					AdditionalRecords[pos] = value;
-				}
 				else
 				{
-					AdditionalRecords.Add(value);
+					int pos = FindOptRecordIndex();
+					if (pos >= 0)
+					{
+						AdditionalRecords[pos] = value;
+					}
+					else
+					{
+						AdditionalRecords.Add(value);
+					}
 				}
 			}
 		}
@@ -296,11 +339,11 @@ namespace ARSoft.Tools.Net.Dns
 			switch ((OperationCode) ((flags & 0x7800) >> 11))
 			{
 				case OperationCode.Update:
-					res = new DnsUpdateMessage();
+					res = new DnsUpdateMessage(initializeTransactionId: false);
 					break;
 
 				default:
-					res = new DnsMessage();
+					res = new DnsMessage(initializeTransactionId: false);
 					break;
 			}
 
@@ -319,7 +362,20 @@ namespace ARSoft.Tools.Net.Dns
 		internal static TMessage Parse<TMessage>(IList<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
 			where TMessage : DnsMessageBase, new()
 		{
-			TMessage result = new();
+			TMessage result;
+			if (typeof(TMessage) == typeof(DnsMessage))
+			{
+				result = (TMessage) (object) new DnsMessage(initializeTransactionId: false);
+			}
+			else if (typeof(TMessage) == typeof(DnsUpdateMessage))
+			{
+				result = (TMessage) (object) new DnsUpdateMessage(initializeTransactionId: false);
+			}
+			else
+			{
+				result = new TMessage();
+			}
+
 			result.ParseInternal(data, tsigKeySelector, originalMac);
 			return result;
 		}
@@ -333,11 +389,30 @@ namespace ARSoft.Tools.Net.Dns
 			ParseQuestionSection(data, ref currentPosition, questionCount);
 			ParseAnswerSection(data, ref currentPosition, answerRecordCount);
 			ParseAuthoritySection(data, ref currentPosition, authorityRecordCount);
-			AdditionalRecords = ParseRecordSection(data, ref currentPosition, additionalRecordCount);
+			if (additionalRecordCount > 0)
+			{
+				if (AdditionalRecords.Count > 0)
+					AdditionalRecords.Clear();
+				AdditionalRecords.EnsureCapacity(additionalRecordCount);
+				ParseRecordSectionInto(AdditionalRecords, data, ref currentPosition, additionalRecordCount);
+			}
+			else if (AdditionalRecords.Count > 0)
+			{
+				AdditionalRecords.Clear();
+			}
 
 			if (AdditionalRecords.Count > 0)
 			{
-				var tSigPos = AdditionalRecords.FindIndex(record => (record.RecordType == RecordType.TSig));
+				int tSigPos = -1;
+				for (int i = 0; i < AdditionalRecords.Count; i++)
+				{
+					if (AdditionalRecords[i].RecordType == RecordType.TSig)
+					{
+						tSigPos = i;
+						break;
+					}
+				}
+
 				if (tSigPos == (AdditionalRecords.Count - 1))
 				{
 					TSigOptions = (TSigRecord) AdditionalRecords[tSigPos];
@@ -351,16 +426,61 @@ namespace ARSoft.Tools.Net.Dns
 
 		private void ParseHeader(IList<byte> data, ref int currentPosition, out int questionCount, out int answerRecordCount, out int authorityRecordCount, out int additionalRecordCount)
 		{
-			TransactionID = ParseUShort(data, ref currentPosition);
-			Flags = ParseUShort(data, ref currentPosition);
-			questionCount = ParseUShort(data, ref currentPosition);
-			answerRecordCount = ParseUShort(data, ref currentPosition);
-			authorityRecordCount = ParseUShort(data, ref currentPosition);
-			additionalRecordCount = ParseUShort(data, ref currentPosition);
+			if (data is byte[] byteArray)
+			{
+				ParseHeaderSpan(byteArray.AsSpan(), ref currentPosition, out questionCount, out answerRecordCount, out authorityRecordCount, out additionalRecordCount);
+			}
+			else if (data is ArraySegment<byte> arraySegment)
+			{
+				ParseHeaderSpan(arraySegment.AsSpan(), ref currentPosition, out questionCount, out answerRecordCount, out authorityRecordCount, out additionalRecordCount);
+			}
+			else
+			{
+				TransactionID = ParseUShort(data, ref currentPosition);
+				Flags = ParseUShort(data, ref currentPosition);
+				questionCount = ParseUShort(data, ref currentPosition);
+				answerRecordCount = ParseUShort(data, ref currentPosition);
+				authorityRecordCount = ParseUShort(data, ref currentPosition);
+				additionalRecordCount = ParseUShort(data, ref currentPosition);
+			}
 		}
+
+		private void ParseHeaderSpan(ReadOnlySpan<byte> data, ref int currentPosition, out int questionCount, out int answerRecordCount, out int authorityRecordCount, out int additionalRecordCount)
+		{
+			if (data.Length - currentPosition < 12)
+				throw new ArgumentOutOfRangeException(nameof(data), "DNS header requires at least 12 bytes.");
+
+			var header = data.Slice(currentPosition, 12);
+			TransactionID = BinaryPrimitives.ReadUInt16BigEndian(header);
+			Flags = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(2));
+			questionCount = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(4));
+			answerRecordCount = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(6));
+			authorityRecordCount = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(8));
+			additionalRecordCount = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(10));
+			currentPosition += 12;
+		}
+
+		internal virtual List<DnsQuestion>? ReuseQuestionList => null;
 
 		protected void ParseQuestionSection(IList<byte> data, ref int currentPosition, int recordCount)
 		{
+			if (recordCount == 0)
+				return;
+
+			var targetList = ReuseQuestionList;
+			if (targetList != null)
+			{
+				if (targetList.Count > 0)
+					targetList.Clear();
+				targetList.EnsureCapacity(recordCount);
+				for (var i = 0; i < recordCount; i++)
+				{
+					targetList.Add(DnsQuestion.Parse(data, ref currentPosition));
+				}
+
+				return;
+			}
+
 			var questions = new List<DnsQuestion>(recordCount);
 
 			for (var i = 0; i < recordCount; i++)
@@ -375,15 +495,18 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected abstract void ParseAuthoritySection(IList<byte> data, ref int currentPosition, int recordCount);
 
+		protected static void ParseRecordSectionInto(List<DnsRecordBase> target, IList<byte> resultData, ref int currentPosition, int recordCount)
+		{
+			for (var i = 0; i < recordCount; i++)
+			{
+				target.Add(DnsRecordBase.ParseRecordFromMessage(resultData, ref currentPosition));
+			}
+		}
+
 		protected static List<DnsRecordBase> ParseRecordSection(IList<byte> resultData, ref int currentPosition, int recordCount)
 		{
 			var sectionList = new List<DnsRecordBase>(recordCount);
-
-			for (var i = 0; i < recordCount; i++)
-			{
-				sectionList.Add(DnsRecordBase.ParseRecordFromMessage(resultData, ref currentPosition));
-			}
-
+			ParseRecordSectionInto(sectionList, resultData, ref currentPosition, recordCount);
 			return sectionList;
 		}
 
@@ -396,78 +519,257 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static string ParseText(IList<byte> resultData, ref int currentPosition, int length)
 		{
+			if (length == 0)
+				return String.Empty;
+
+			if (resultData is byte[] byteArray)
+			{
+				var str = Encoding.ASCII.GetString(byteArray.AsSpan(currentPosition, length));
+				currentPosition += length;
+				return str;
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				var str = Encoding.ASCII.GetString(arraySegment.AsSpan(currentPosition, length));
+				currentPosition += length;
+				return str;
+			}
+
 			return Encoding.ASCII.GetString(ParseByteData(resultData, ref currentPosition, length));
 		}
 
-		internal static DomainName ParseDomainName(IList<byte> resultData, ref int currentPosition)
+		internal static DomainName ParseDomainName(byte[] resultData, ref int currentPosition)
+			=> ParseDomainName(resultData.AsSpan(), ref currentPosition);
+
+		internal static DomainName ParseDomainName(ReadOnlySpan<byte> resultData, ref int currentPosition)
 		{
 			DomainName res = ParseDomainName(resultData, currentPosition, out var firstLabelLength);
 			currentPosition += firstLabelLength;
 			return res;
 		}
 
+		internal static DomainName ParseDomainName(IList<byte> resultData, ref int currentPosition)
+		{
+			if (resultData is byte[] byteArray)
+				return ParseDomainName(byteArray.AsSpan(), ref currentPosition);
+
+			if (resultData is ArraySegment<byte> arraySegment)
+				return ParseDomainName(arraySegment.AsSpan(), ref currentPosition);
+
+			DomainName res = ParseDomainName(resultData, currentPosition, out var firstLabelLength);
+			currentPosition += firstLabelLength;
+			return res;
+		}
+
+		internal static ushort ParseUShort(byte[] resultData, ref int currentPosition)
+			=> ParseUShort(resultData.AsSpan(), ref currentPosition);
+
+		internal static ushort ParseUShort(ReadOnlySpan<byte> resultData, ref int currentPosition)
+		{
+			ushort res = BinaryPrimitives.ReadUInt16BigEndian(resultData.Slice(currentPosition, 2));
+			currentPosition += 2;
+			return res;
+		}
+
 		internal static ushort ParseUShort(IList<byte> resultData, ref int currentPosition)
 		{
-			ushort res;
+			if (resultData is byte[] byteArray)
+			{
+				ushort res = BinaryPrimitives.ReadUInt16BigEndian(byteArray.AsSpan(currentPosition, 2));
+				currentPosition += 2;
+				return res;
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				ushort res = BinaryPrimitives.ReadUInt16BigEndian(arraySegment.AsSpan(currentPosition, 2));
+				currentPosition += 2;
+				return res;
+			}
 
 			if (BitConverter.IsLittleEndian)
-			{
-				res = (ushort) ((resultData[currentPosition++] << 8) | resultData[currentPosition++]);
-			}
-			else
-			{
-				res = (ushort) (resultData[currentPosition++] | (resultData[currentPosition++] << 8));
-			}
+				return (ushort) ((resultData[currentPosition++] << 8) | resultData[currentPosition++]);
 
-			return res;
+			return (ushort) (resultData[currentPosition++] | (resultData[currentPosition++] << 8));
 		}
 
 		internal static int ParseInt(IList<byte> resultData, ref int currentPosition)
 		{
-			int res;
+			if (resultData is byte[] byteArray)
+			{
+				int res = BinaryPrimitives.ReadInt32BigEndian(byteArray.AsSpan(currentPosition, 4));
+				currentPosition += 4;
+				return res;
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				int res = BinaryPrimitives.ReadInt32BigEndian(arraySegment.AsSpan(currentPosition, 4));
+				currentPosition += 4;
+				return res;
+			}
 
 			if (BitConverter.IsLittleEndian)
-			{
-				res = ((resultData[currentPosition++] << 24) | (resultData[currentPosition++] << 16) | (resultData[currentPosition++] << 8) | resultData[currentPosition++]);
-			}
-			else
-			{
-				res = (resultData[currentPosition++] | (resultData[currentPosition++] << 8) | (resultData[currentPosition++] << 16) | (resultData[currentPosition++] << 24));
-			}
+				return ((resultData[currentPosition++] << 24) | (resultData[currentPosition++] << 16) | (resultData[currentPosition++] << 8) | resultData[currentPosition++]);
 
-			return res;
+			return (resultData[currentPosition++] | (resultData[currentPosition++] << 8) | (resultData[currentPosition++] << 16) | (resultData[currentPosition++] << 24));
 		}
 
 		internal static uint ParseUInt(IList<byte> resultData, ref int currentPosition)
 		{
-			uint res;
+			if (resultData is byte[] byteArray)
+			{
+				uint res = BinaryPrimitives.ReadUInt32BigEndian(byteArray.AsSpan(currentPosition, 4));
+				currentPosition += 4;
+				return res;
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				uint res = BinaryPrimitives.ReadUInt32BigEndian(arraySegment.AsSpan(currentPosition, 4));
+				currentPosition += 4;
+				return res;
+			}
 
 			if (BitConverter.IsLittleEndian)
-			{
-				res = (((uint) resultData[currentPosition++] << 24) | ((uint) resultData[currentPosition++] << 16) | ((uint) resultData[currentPosition++] << 8) | resultData[currentPosition++]);
-			}
-			else
-			{
-				res = (resultData[currentPosition++] | ((uint) resultData[currentPosition++] << 8) | ((uint) resultData[currentPosition++] << 16) | ((uint) resultData[currentPosition++] << 24));
-			}
+				return (((uint) resultData[currentPosition++] << 24) | ((uint) resultData[currentPosition++] << 16) | ((uint) resultData[currentPosition++] << 8) | resultData[currentPosition++]);
 
-			return res;
+			return (resultData[currentPosition++] | ((uint) resultData[currentPosition++] << 8) | ((uint) resultData[currentPosition++] << 16) | ((uint) resultData[currentPosition++] << 24));
 		}
 
 		internal static ulong ParseULong(IList<byte> resultData, ref int currentPosition)
 		{
-			ulong res;
+			if (resultData is byte[] byteArray)
+			{
+				ulong res = BinaryPrimitives.ReadUInt64BigEndian(byteArray.AsSpan(currentPosition, 8));
+				currentPosition += 8;
+				return res;
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				ulong res = BinaryPrimitives.ReadUInt64BigEndian(arraySegment.AsSpan(currentPosition, 8));
+				currentPosition += 8;
+				return res;
+			}
 
 			if (BitConverter.IsLittleEndian)
+				return ((ulong) ParseUInt(resultData, ref currentPosition) << 32) | ParseUInt(resultData, ref currentPosition);
+
+			return ParseUInt(resultData, ref currentPosition) | ((ulong) ParseUInt(resultData, ref currentPosition) << 32);
+		}
+
+		[InlineArray(8)]
+		private struct LabelBuffer8
+		{
+			private string _element0;
+		}
+
+		private static DomainName ParseDomainName(ReadOnlySpan<byte> resultData, int currentPosition, out int uncompressedLabelBytes)
+		{
+			LabelBuffer8 inlineLabels = default;
+			int labelCount = 0;
+			List<string>? overflowLabels = null;
+
+			bool isInUncompressedSpace = true;
+			uncompressedLabelBytes = 0;
+
+			for (int i = 0; i < 127; i++) // max is 127 labels (see RFC 2065)
 			{
-				res = ((ulong) ParseUInt(resultData, ref currentPosition) << 32) | ParseUInt(resultData, ref currentPosition);
+				byte currentByte = resultData[currentPosition++];
+				if (currentByte == 0)
+				{
+					// end of domain, RFC1035
+					if (isInUncompressedSpace)
+						uncompressedLabelBytes += 1;
+
+					if (labelCount == 0 && overflowLabels == null)
+						return DomainName.Root;
+
+					if (overflowLabels != null)
+						return new DomainName(overflowLabels.ToArray());
+
+					string[] labelsArr = new string[labelCount];
+					((ReadOnlySpan<string>) inlineLabels).Slice(0, labelCount).CopyTo(labelsArr);
+					return new DomainName(labelsArr);
+				}
+				else if (currentByte >= 192)
+				{
+					// Pointer, RFC1035
+					if (isInUncompressedSpace)
+					{
+						uncompressedLabelBytes += 2;
+						isInUncompressedSpace = false;
+					}
+
+					int pointer = ((currentByte - 192) << 8) | resultData[currentPosition];
+					currentPosition = pointer;
+				}
+				else if (currentByte == 65)
+				{
+					// binary EDNS label, RFC2673, RFC3363, RFC3364
+					int length = resultData[currentPosition++];
+					if (isInUncompressedSpace)
+						uncompressedLabelBytes += 1;
+					if (length == 0)
+						length = 256;
+
+					StringBuilder sb = new StringBuilder();
+					sb.Append(@"\[x");
+					string suffix = "/" + length + "]";
+
+					do
+					{
+						currentByte = resultData[currentPosition++];
+						if (isInUncompressedSpace)
+							uncompressedLabelBytes += 1;
+
+						if (length < 8)
+						{
+							currentByte &= (byte) (0xff >> (8 - length));
+						}
+
+						sb.Append(currentByte.ToString("x2"));
+						length -= 8;
+					} while (length > 0);
+
+					sb.Append(suffix);
+					AddLabel(sb.ToString(), ref inlineLabels, ref labelCount, ref overflowLabels);
+				}
+				else if (currentByte >= 64)
+				{
+					// extended dns label RFC 2671
+					throw new NotSupportedException("Unsupported extended dns label");
+				}
+				else
+				{
+					if (isInUncompressedSpace)
+						uncompressedLabelBytes += 1 + currentByte;
+
+					string label = currentByte == 0
+						? String.Empty
+						: Encoding.ASCII.GetString(resultData.Slice(currentPosition, currentByte));
+					currentPosition += currentByte;
+					AddLabel(label, ref inlineLabels, ref labelCount, ref overflowLabels);
+				}
+			}
+
+			throw new FormatException("Domain name could not be parsed. Invalid message?");
+		}
+
+		private static void AddLabel(string label, ref LabelBuffer8 inlineLabels, ref int labelCount, ref List<string>? overflowLabels)
+		{
+			if (overflowLabels != null)
+			{
+				overflowLabels.Add(label);
+			}
+			else if (labelCount < 8)
+			{
+				inlineLabels[labelCount++] = label;
 			}
 			else
 			{
-				res = ParseUInt(resultData, ref currentPosition) | ((ulong) ParseUInt(resultData, ref currentPosition) << 32);
+				overflowLabels = new List<string>(16);
+				for (int i = 0; i < 8; i++)
+					overflowLabels.Add(inlineLabels[i]);
+				overflowLabels.Add(label);
 			}
-
-			return res;
 		}
 
 		private static DomainName ParseDomainName(IList<byte> resultData, int currentPosition, out int uncompressedLabelBytes)
@@ -486,7 +788,7 @@ namespace ARSoft.Tools.Net.Dns
 					if (isInUncompressedSpace)
 						uncompressedLabelBytes += 1;
 
-					return new DomainName(labels.ToArray());
+					return labels.Count == 0 ? DomainName.Root : new DomainName(labels.ToArray());
 				}
 				else if (currentByte >= 192)
 				{
@@ -572,7 +874,7 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				if (resultData is ArraySegment<byte> arraySegment)
 				{
-					var res = arraySegment.Slice(currentPosition, length).ToArray();
+					var res = arraySegment.AsSpan(currentPosition, length).ToArray();
 					currentPosition += length;
 					return res;
 				}
@@ -635,79 +937,106 @@ namespace ARSoft.Tools.Net.Dns
 
 			maxLength += GetSectionsMaxLength();
 
-			byte[] buffer = new byte[maxLength];
-
-			ArraySegment<byte> messageData = new ArraySegment<byte>(buffer, messageOffset, maxLength - messageOffset);
-
-			int currentMessageDataPosition = 0;
-
-			EncodeUShort(messageData, ref currentMessageDataPosition, TransactionID);
-			EncodeUShort(messageData, ref currentMessageDataPosition, Flags);
-
-			Dictionary<DomainName, ushort> domainNames = new Dictionary<DomainName, ushort>();
-			EncodeSections(messageData, ref currentMessageDataPosition, domainNames);
-
-			if (TSigOptions == null)
+			byte[] buffer = ArrayPool<byte>.Shared.Rent(maxLength);
+			var domainNames = _compressionDictionary;
+			if (domainNames != null)
 			{
-				newTSigMac = null;
+				_compressionDictionary = null;
+				domainNames.Clear();
 			}
 			else
 			{
-				if (!IsQuery)
-				{
-					EncodeUShort(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, (ushort) originalTsigMac.Length);
-					Buffer.BlockCopy(originalTsigMac, 0, buffer, DnsRawPackage.LENGTH_HEADER_LENGTH + 2, originalTsigMac.Length);
-				}
-
-				EncodeUShort(messageData, 0, TSigOptions.OriginalID);
-
-				int tsigVariablesPosition = currentMessageDataPosition;
-
-				if (isSubSequentResponse)
-				{
-					TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
-					EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
-				}
-				else
-				{
-					EncodeDomainName(messageData, ref tsigVariablesPosition, TSigOptions.Name, null, false);
-					EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.RecordClass);
-					EncodeInt(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.TimeToLive);
-					EncodeDomainName(messageData, ref tsigVariablesPosition, TSigAlgorithmHelper.GetDomainName(TSigOptions.Algorithm), null, false);
-					TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
-					EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
-					EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Error);
-					EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.OtherData.Length);
-					EncodeByteArray(messageData, ref tsigVariablesPosition, TSigOptions.OtherData);
-				}
-
-				var hashAlgorithm = TSigAlgorithmHelper.GetHashAlgorithm(TSigOptions.Algorithm);
-				if ((hashAlgorithm != null) && (TSigOptions.KeyData != null) && (TSigOptions.KeyData.Length > 0))
-				{
-					hashAlgorithm.Init(new KeyParameter(TSigOptions.KeyData));
-					newTSigMac = new byte[hashAlgorithm.GetMacSize()];
-					hashAlgorithm.BlockUpdate(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, tsigVariablesPosition + messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH);
-					hashAlgorithm.DoFinal(newTSigMac, 0);
-
-					if (!IsQuery && originalTsigMac.Length != 0 && originalTsigMac.Length < hashAlgorithm.GetMacSize())
-					{
-						newTSigMac = newTSigMac.Take(originalTsigMac.Length).ToArray();
-					}
-				}
-				else
-				{
-					newTSigMac = Array.Empty<byte>();
-				}
-
-				EncodeUShort(messageData, 0, TransactionID);
-				EncodeUShort(messageData, 10, (ushort) (AdditionalRecords.Count + 1));
-
-				TSigOptions.Encode(messageData, ref currentMessageDataPosition, domainNames, newTSigMac);
+				domainNames = new Dictionary<DomainName, ushort>(16);
 			}
 
-			EncodeUShort(buffer, messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH, (ushort) currentMessageDataPosition);
+			try
+			{
+				ArraySegment<byte> messageData = new ArraySegment<byte>(buffer, messageOffset, maxLength - messageOffset);
 
-			return new DnsRawPackage(new ArraySegment<byte>(buffer, messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH, currentMessageDataPosition + DnsRawPackage.LENGTH_HEADER_LENGTH), currentMessageDataPosition);
+				int currentMessageDataPosition = 0;
+
+				EncodeUShort(messageData, ref currentMessageDataPosition, TransactionID);
+				EncodeUShort(messageData, ref currentMessageDataPosition, Flags);
+
+				EncodeSections(messageData, ref currentMessageDataPosition, domainNames);
+
+				if (TSigOptions == null)
+				{
+					newTSigMac = null;
+				}
+				else
+				{
+					if (!IsQuery)
+					{
+						EncodeUShort(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, (ushort) originalTsigMac.Length);
+						Buffer.BlockCopy(originalTsigMac, 0, buffer, DnsRawPackage.LENGTH_HEADER_LENGTH + 2, originalTsigMac.Length);
+					}
+
+					EncodeUShort(messageData, 0, TSigOptions.OriginalID);
+
+					int tsigVariablesPosition = currentMessageDataPosition;
+
+					if (isSubSequentResponse)
+					{
+						TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
+						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
+					}
+					else
+					{
+						EncodeDomainName(messageData, ref tsigVariablesPosition, TSigOptions.Name, null, false);
+						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.RecordClass);
+						EncodeInt(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.TimeToLive);
+						EncodeDomainName(messageData, ref tsigVariablesPosition, TSigAlgorithmHelper.GetDomainName(TSigOptions.Algorithm), null, false);
+						TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
+						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
+						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Error);
+						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.OtherData.Length);
+						EncodeByteArray(messageData, ref tsigVariablesPosition, TSigOptions.OtherData);
+					}
+
+					var hashAlgorithm = TSigAlgorithmHelper.GetHashAlgorithm(TSigOptions.Algorithm);
+					if ((hashAlgorithm != null) && (TSigOptions.KeyData != null) && (TSigOptions.KeyData.Length > 0))
+					{
+						hashAlgorithm.Init(new KeyParameter(TSigOptions.KeyData));
+						newTSigMac = new byte[hashAlgorithm.GetMacSize()];
+						hashAlgorithm.BlockUpdate(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, tsigVariablesPosition + messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH);
+						hashAlgorithm.DoFinal(newTSigMac, 0);
+
+						if (!IsQuery && originalTsigMac.Length != 0 && originalTsigMac.Length < hashAlgorithm.GetMacSize())
+						{
+							newTSigMac = newTSigMac[..originalTsigMac.Length];
+						}
+					}
+					else
+					{
+						newTSigMac = Array.Empty<byte>();
+					}
+
+					EncodeUShort(messageData, 0, TransactionID);
+					EncodeUShort(messageData, 10, (ushort) (AdditionalRecords.Count + 1));
+
+					TSigOptions.Encode(messageData, ref currentMessageDataPosition, domainNames, newTSigMac);
+				}
+
+				int frameOffset = messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH;
+				int framedLength = currentMessageDataPosition + DnsRawPackage.LENGTH_HEADER_LENGTH;
+				BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(frameOffset, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) currentMessageDataPosition);
+
+				return new DnsRawPackage(new ArraySegment<byte>(buffer, frameOffset, framedLength), currentMessageDataPosition, buffer);
+			}
+			catch
+			{
+				ArrayPool<byte>.Shared.Return(buffer);
+				throw;
+			}
+			finally
+			{
+				if (domainNames.Count <= 512)
+				{
+					domainNames.Clear();
+					_compressionDictionary ??= domainNames;
+				}
+			}
 		}
 
 		internal static void EncodeUShort(IList<byte> buffer, int currentPosition, ushort value)
@@ -717,6 +1046,19 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static void EncodeUShort(IList<byte> buffer, ref int currentPosition, ushort value)
 		{
+			if (buffer is ArraySegment<byte> seg)
+			{
+				BinaryPrimitives.WriteUInt16BigEndian(seg.AsSpan(currentPosition, 2), value);
+				currentPosition += 2;
+				return;
+			}
+			else if (buffer is byte[] arr)
+			{
+				BinaryPrimitives.WriteUInt16BigEndian(arr.AsSpan(currentPosition, 2), value);
+				currentPosition += 2;
+				return;
+			}
+
 			if (BitConverter.IsLittleEndian)
 			{
 				buffer[currentPosition++] = (byte) ((value >> 8) & 0xff);
@@ -731,6 +1073,19 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static void EncodeInt(IList<byte> buffer, ref int currentPosition, int value)
 		{
+			if (buffer is ArraySegment<byte> seg)
+			{
+				BinaryPrimitives.WriteInt32BigEndian(seg.AsSpan(currentPosition, 4), value);
+				currentPosition += 4;
+				return;
+			}
+			else if (buffer is byte[] arr)
+			{
+				BinaryPrimitives.WriteInt32BigEndian(arr.AsSpan(currentPosition, 4), value);
+				currentPosition += 4;
+				return;
+			}
+
 			if (BitConverter.IsLittleEndian)
 			{
 				buffer[currentPosition++] = (byte) ((value >> 24) & 0xff);
@@ -749,6 +1104,19 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static void EncodeUInt(IList<byte> buffer, ref int currentPosition, uint value)
 		{
+			if (buffer is ArraySegment<byte> seg)
+			{
+				BinaryPrimitives.WriteUInt32BigEndian(seg.AsSpan(currentPosition, 4), value);
+				currentPosition += 4;
+				return;
+			}
+			else if (buffer is byte[] arr)
+			{
+				BinaryPrimitives.WriteUInt32BigEndian(arr.AsSpan(currentPosition, 4), value);
+				currentPosition += 4;
+				return;
+			}
+
 			if (BitConverter.IsLittleEndian)
 			{
 				buffer[currentPosition++] = (byte) ((value >> 24) & 0xff);
@@ -767,6 +1135,19 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static void EncodeULong(IList<byte> buffer, ref int currentPosition, ulong value)
 		{
+			if (buffer is ArraySegment<byte> seg)
+			{
+				BinaryPrimitives.WriteUInt64BigEndian(seg.AsSpan(currentPosition, 8), value);
+				currentPosition += 8;
+				return;
+			}
+			else if (buffer is byte[] arr)
+			{
+				BinaryPrimitives.WriteUInt64BigEndian(arr.AsSpan(currentPosition, 8), value);
+				currentPosition += 8;
+				return;
+			}
+
 			if (BitConverter.IsLittleEndian)
 			{
 				EncodeUInt(buffer, ref currentPosition, (uint) ((value >> 32) & 0xffffffff));
@@ -781,6 +1162,17 @@ namespace ARSoft.Tools.Net.Dns
 
 		internal static void EncodeDomainName(IList<byte> messageData, ref int currentPosition, DomainName name, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 		{
+			if (messageData is ArraySegment<byte> seg)
+			{
+				EncodeDomainNameSpan(seg.AsSpan(), ref currentPosition, name, domainNames, useCanonical);
+				return;
+			}
+			else if (messageData is byte[] arr)
+			{
+				EncodeDomainNameSpan(arr.AsSpan(), ref currentPosition, name, domainNames, useCanonical);
+				return;
+			}
+
 			if (name.LabelCount == 0)
 			{
 				messageData[currentPosition++] = 0;
@@ -810,8 +1202,71 @@ namespace ARSoft.Tools.Net.Dns
 			EncodeDomainName(messageData, ref currentPosition, name.GetParentName(), domainNames, useCanonical);
 		}
 
+		private static void EncodeDomainNameSpan(Span<byte> dest, ref int currentPosition, DomainName name, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		{
+			string[] labels = name.Labels;
+			if (labels.Length == 0)
+			{
+				dest[currentPosition++] = 0;
+				return;
+			}
+
+			bool isCompressionAllowed = !useCanonical && (domainNames != null);
+			DomainName? currentName = name;
+
+			for (int i = 0; i < labels.Length; i++)
+			{
+				if (isCompressionAllowed)
+				{
+					if (domainNames!.TryGetValue(currentName!, out var pointer))
+					{
+						BinaryPrimitives.WriteUInt16BigEndian(dest.Slice(currentPosition, 2), pointer);
+						currentPosition += 2;
+						return;
+					}
+
+					domainNames[currentName!] = (ushort) (currentPosition | 0xc000);
+				}
+
+				string label = labels[i];
+				dest[currentPosition++] = (byte) label.Length;
+
+				int bytesWritten = Encoding.ASCII.GetBytes(label, dest.Slice(currentPosition));
+				if (useCanonical)
+				{
+					Span<byte> labelSpan = dest.Slice(currentPosition, bytesWritten);
+					for (int j = 0; j < labelSpan.Length; j++)
+					{
+						byte b = labelSpan[j];
+						if (b is >= (byte) 'A' and <= (byte) 'Z')
+							labelSpan[j] = (byte) (b + 0x20);
+					}
+				}
+
+				currentPosition += bytesWritten;
+
+				if (isCompressionAllowed && i + 1 < labels.Length)
+				{
+					currentName = currentName!.GetParentName();
+				}
+			}
+
+			dest[currentPosition++] = 0;
+		}
+
 		internal static void EncodeTextBlock(IList<byte> messageData, ref int currentPosition, string text)
 		{
+			if (messageData is ArraySegment<byte> seg)
+			{
+				EncodeTextBlockSpan(seg.AsSpan(), ref currentPosition, text);
+				return;
+			}
+			else if (messageData is byte[] arr)
+			{
+				EncodeTextBlockSpan(arr.AsSpan(), ref currentPosition, text);
+				return;
+			}
+
 			var textData = Encoding.ASCII.GetBytes(text);
 
 			var blockLength = Math.Min(255, textData.Length);
@@ -819,10 +1274,71 @@ namespace ARSoft.Tools.Net.Dns
 			EncodeByteArray(messageData, ref currentPosition, textData, 0, blockLength);
 		}
 
+		private static void EncodeTextBlockSpan(Span<byte> dest, ref int currentPosition, string text)
+		{
+			int byteCount = Encoding.ASCII.GetByteCount(text);
+			if (byteCount <= 255)
+			{
+				dest[currentPosition++] = (byte) byteCount;
+				currentPosition += Encoding.ASCII.GetBytes(text, dest.Slice(currentPosition));
+				return;
+			}
+
+			byte[]? rented = byteCount <= 1024 ? null : ArrayPool<byte>.Shared.Rent(byteCount);
+			try
+			{
+				Span<byte> tmp = rented != null ? rented.AsSpan(0, byteCount) : stackalloc byte[byteCount];
+				Encoding.ASCII.GetBytes(text, tmp);
+				dest[currentPosition++] = 255;
+				tmp.Slice(0, 255).CopyTo(dest.Slice(currentPosition));
+				currentPosition += 255;
+			}
+			finally
+			{
+				if (rented != null)
+					ArrayPool<byte>.Shared.Return(rented);
+			}
+		}
+
 		internal static void EncodeTextWithoutLength(IList<byte> messageData, ref int currentPosition, string text)
 		{
+			if (messageData is ArraySegment<byte> seg)
+			{
+				currentPosition += Encoding.ASCII.GetBytes(text, seg.AsSpan(currentPosition));
+				return;
+			}
+			else if (messageData is byte[] arr)
+			{
+				currentPosition += Encoding.ASCII.GetBytes(text, arr.AsSpan(currentPosition));
+				return;
+			}
+
 			byte[] textData = Encoding.ASCII.GetBytes(text);
 			EncodeByteArray(messageData, ref currentPosition, textData, textData.Length);
+		}
+
+		internal static void EncodeByteSpan(IList<byte> messageData, ref int currentPosition, ReadOnlySpan<byte> data)
+		{
+			if (data.IsEmpty)
+				return;
+
+			if (messageData is ArraySegment<byte> arraySegment)
+			{
+				data.CopyTo(arraySegment.AsSpan(currentPosition));
+				currentPosition += data.Length;
+			}
+			else if (messageData is byte[] byteArray)
+			{
+				data.CopyTo(byteArray.AsSpan(currentPosition));
+				currentPosition += data.Length;
+			}
+			else
+			{
+				for (int i = 0; i < data.Length; i++)
+				{
+					messageData[currentPosition++] = data[i];
+				}
+			}
 		}
 
 		internal static void EncodeByteArray(IList<byte> messageData, ref int currentPosition, byte[]? data)

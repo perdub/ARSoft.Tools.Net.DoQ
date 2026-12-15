@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -235,6 +236,8 @@ public class QuicServerTransport : IServerTransport
 		bool handedOffToServer = false;
 		bool receivedCompleteMessageBytes = false;
 		CancellationTokenSource? timeoutCts = null;
+		byte[] scratchBuf = ArrayPool<byte>.Shared.Rent(2);
+		byte[]? fullBuf = null;
 
 		try
 		{
@@ -242,8 +245,7 @@ public class QuicServerTransport : IServerTransport
 			timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
 			timeoutCts.CancelAfter(_timeoutMilliseconds);
 
-			var lengthBuf = new byte[2];
-			int lengthRead = await ReadAtMostOrExactNoAbortAsync(stream, lengthBuf, timeoutCts.Token).ConfigureAwait(false);
+			int lengthRead = await ReadAtMostOrExactNoAbortAsync(stream, scratchBuf.AsMemory(0, 2), timeoutCts.Token).ConfigureAwait(false);
 			if (lengthRead < 2)
 			{
 				// Empty stream + FIN or 1-byte length + FIN -> RFC 9250 Section 4.3.3 Protocol Error
@@ -251,14 +253,14 @@ public class QuicServerTransport : IServerTransport
 				return;
 			}
 
-			int length = BinaryPrimitives.ReadUInt16BigEndian(lengthBuf);
+			int length = BinaryPrimitives.ReadUInt16BigEndian(scratchBuf.AsSpan(0, 2));
 			if (length < DoQMessageHelper.MinimumDnsMessageLength)
 			{
 				await AbortConnectionAsync(state, DoQErrorCode.ProtocolError).ConfigureAwait(false);
 				return;
 			}
 
-			byte[]? fullBuf = await ReadPayloadIncrementalAsync(stream, lengthBuf, length, timeoutCts.Token).ConfigureAwait(false);
+			fullBuf = await ReadPayloadIncrementalRentedAsync(stream, scratchBuf, length, timeoutCts.Token).ConfigureAwait(false);
 			if (fullBuf == null)
 			{
 				// Truncated payload + FIN -> RFC 9250 Section 4.3.3 Protocol Error
@@ -269,8 +271,7 @@ public class QuicServerTransport : IServerTransport
 			receivedCompleteMessageBytes = true;
 
 			// RFC 9250 Section 4.2 & 4.3.3: client MUST indicate STREAM FIN and MUST NOT send multiple queries on one stream
-			var trailing = new byte[1];
-			int extra = await ReadOnceNoAbortAsync(stream, trailing, timeoutCts.Token).ConfigureAwait(false);
+			int extra = await ReadOnceNoAbortAsync(stream, scratchBuf.AsMemory(0, 1), timeoutCts.Token).ConfigureAwait(false);
 			if (extra != 0)
 			{
 				await AbortConnectionAsync(state, DoQErrorCode.ProtocolError).ConfigureAwait(false);
@@ -278,14 +279,17 @@ public class QuicServerTransport : IServerTransport
 			}
 
 			// Validate DNS wire format, Message ID == 0, absence of edns-tcp-keepalive, and valid RDATA semantics
-			var validation = DoQMessageHelper.ValidateWireMessage(fullBuf.AsSpan(2), requireZeroMessageId: true);
-			if (!validation.IsValid || validation.HasTcpKeepAlive || !DoQMessageHelper.ValidateDnsPayloadSemantics(fullBuf.AsSpan(2).ToArray()))
+			var validation = DoQMessageHelper.ValidateWireMessage(fullBuf.AsSpan(2, length), requireZeroMessageId: true);
+			if (!validation.IsValid || validation.HasTcpKeepAlive || !DoQMessageHelper.ValidateDnsPayloadSemantics(new ArraySegment<byte>(fullBuf, 2, length), out var parsedMessage))
 			{
 				await AbortConnectionAsync(state, DoQErrorCode.ProtocolError).ConfigureAwait(false);
 				return;
 			}
 
-			var rawPackage = new DnsReceivedRawPackage(fullBuf, state.RemoteEndPoint, state.LocalEndPoint);
+			var rawPackage = new DnsReceivedRawPackage(fullBuf, length, state.RemoteEndPoint, state.LocalEndPoint, isPooled: true)
+			{
+				PreParsedMessage = parsedMessage is { TSigOptions: null } ? parsedMessage : null
+			};
 			var serverCon = new QuicServerConnection(this, state, stream, rawPackage);
 
 			if (!_connectionQueue.Writer.TryWrite(serverCon))
@@ -349,9 +353,12 @@ public class QuicServerTransport : IServerTransport
 		}
 		finally
 		{
+			ArrayPool<byte>.Shared.Return(scratchBuf);
 			timeoutCts?.Dispose();
 			if (!handedOffToServer)
 			{
+				if (fullBuf != null)
+					ArrayPool<byte>.Shared.Return(fullBuf);
 				Interlocked.Decrement(ref _activeStreamsCount);
 				Interlocked.Decrement(ref _instanceActiveStreams);
 				await SafeDisposeStreamAsync(stream).ConfigureAwait(false);
@@ -359,44 +366,62 @@ public class QuicServerTransport : IServerTransport
 		}
 	}
 
-	private static async Task<byte[]?> ReadPayloadIncrementalAsync(QuicStream stream, byte[] lengthBuf, int expectedLength, CancellationToken token)
+	private static async ValueTask<byte[]?> ReadPayloadIncrementalRentedAsync(QuicStream stream, byte[] lengthBuf, int expectedLength, CancellationToken token)
 	{
 		if (expectedLength <= 1024)
 		{
-			var fullBuf = new byte[expectedLength + 2];
-			lengthBuf.CopyTo(fullBuf, 0);
+			var fullBuf = ArrayPool<byte>.Shared.Rent(expectedLength + 2);
+			fullBuf[0] = lengthBuf[0];
+			fullBuf[1] = lengthBuf[1];
 			int read = await ReadAtMostOrExactNoAbortAsync(stream, fullBuf.AsMemory(2, expectedLength), token).ConfigureAwait(false);
-			return read == expectedLength ? fullBuf : null;
+			if (read == expectedLength)
+				return fullBuf;
+
+			ArrayPool<byte>.Shared.Return(fullBuf);
+			return null;
 		}
 
 		// Incremental read avoids pre-allocating 64KB before payload bytes arrive (Slowloris mitigation)
 		using var ms = new MemoryStream(Math.Min(expectedLength, 4096) + 2);
 		ms.Write(lengthBuf, 0, 2);
 
-		var chunk = new byte[Math.Min(expectedLength, 4096)];
-		int remaining = expectedLength;
-		while (remaining > 0)
+		var chunk = ArrayPool<byte>.Shared.Rent(Math.Min(expectedLength, 4096));
+		try
 		{
-			int toRead = Math.Min(remaining, chunk.Length);
-			int read = await ReadOnceNoAbortAsync(stream, chunk.AsMemory(0, toRead), token).ConfigureAwait(false);
-			if (read == 0)
-				return null;
+			int remaining = expectedLength;
+			while (remaining > 0)
+			{
+				int toRead = Math.Min(remaining, chunk.Length);
+				int read = await ReadOnceNoAbortAsync(stream, chunk.AsMemory(0, toRead), token).ConfigureAwait(false);
+				if (read == 0)
+					return null;
 
-			ms.Write(chunk, 0, read);
-			remaining -= read;
+				ms.Write(chunk, 0, read);
+				remaining -= read;
+			}
+
+			byte[] resultBuf = ArrayPool<byte>.Shared.Rent(expectedLength + 2);
+			ms.GetBuffer().AsSpan(0, expectedLength + 2).CopyTo(resultBuf);
+			return resultBuf;
 		}
-
-		return ms.ToArray();
+		finally
+		{
+			ArrayPool<byte>.Shared.Return(chunk);
+		}
 	}
 
-	private static Task<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+	private static ValueTask<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
 	{
-		Task<int> readTask = stream.ReadAsync(buffer, CancellationToken.None).AsTask();
+		ValueTask<int> readVt = stream.ReadAsync(buffer, CancellationToken.None);
+		if (readVt.IsCompleted)
+			return readVt;
+
+		Task<int> readTask = readVt.AsTask();
 		ObserveExceptions(readTask);
-		return readTask.WaitAsync(token);
+		return new ValueTask<int>(readTask.WaitAsync(token));
 	}
 
-	private static async Task<int> ReadAtMostOrExactNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+	private static async ValueTask<int> ReadAtMostOrExactNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
 	{
 		int totalRead = 0;
 		while (totalRead < buffer.Length)
@@ -620,7 +645,7 @@ public class QuicServerTransport : IServerTransport
 		public int IncrementCancellations() => Interlocked.Increment(ref _cancellationCount);
 	}
 
-	private sealed class QuicServerConnection : IServerConnection
+	private sealed class QuicServerConnection : IServerConnection, IValueTaskServerConnection
 	{
 		private readonly QuicServerTransport _transport;
 		private readonly ConnectionState _state;
@@ -646,6 +671,7 @@ public class QuicServerTransport : IServerTransport
 		}
 
 		public Task<bool> InitializeAsync(CancellationToken token = default) => Task.FromResult(true);
+		public ValueTask<bool> InitializeValueTaskAsync(CancellationToken token = default) => new(true);
 
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = default)
 		{
@@ -658,12 +684,26 @@ public class QuicServerTransport : IServerTransport
 			return Task.FromResult<DnsReceivedRawPackage?>(null);
 		}
 
-		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+		public ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(CancellationToken token = default)
+		{
+			if (CanRead)
+			{
+				CanRead = false;
+				return new ValueTask<DnsReceivedRawPackage?>(_query);
+			}
+
+			return default;
+		}
+
+		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			if (Volatile.Read(ref _disposed) != 0 || _abortedOrFailed)
 				return false;
 
-			byte[]? wirePacket = DoQMessageHelper.PrepareOutboundFramedPacket(package, isQuery: false, _transport.EnablePadding, out _);
+			byte[]? wirePacket = DoQMessageHelper.PrepareOutboundFramedPacketRented(package, isQuery: false, _transport.EnablePadding, out _, out int framedLength);
 			if (wirePacket == null)
 			{
 				_abortedOrFailed = true;
@@ -675,7 +715,7 @@ public class QuicServerTransport : IServerTransport
 			{
 				// Do NOT call CompleteWrites() here: AXFR/IXFR may call SendAsync multiple times for one query.
 				// STREAM FIN is emitted once in Dispose() after all responses have been written.
-				await _stream.WriteAsync(wirePacket, token).ConfigureAwait(false);
+				await _stream.WriteAsync(wirePacket.AsMemory(0, framedLength), token).ConfigureAwait(false);
 				_hasSentAnyResponse = true;
 				return true;
 			}
@@ -696,6 +736,10 @@ public class QuicServerTransport : IServerTransport
 				_abortCode = DoQErrorCode.InternalError;
 				return false;
 			}
+			finally
+			{
+				ArrayPool<byte>.Shared.Return(wirePacket);
+			}
 		}
 
 		public void Dispose()
@@ -703,6 +747,7 @@ public class QuicServerTransport : IServerTransport
 			if (Interlocked.Exchange(ref _disposed, 1) != 0)
 				return;
 
+			_query.ReturnPooledBuffer();
 			Interlocked.Decrement(ref _activeStreamsCount);
 			Interlocked.Decrement(ref _transport._instanceActiveStreams);
 

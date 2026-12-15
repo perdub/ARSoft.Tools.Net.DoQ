@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 
 namespace ARSoft.Tools.Net.Dns;
@@ -230,7 +231,28 @@ internal static class DoQMessageHelper
 	/// </summary>
 	public static byte[]? PrepareOutboundFramedPacket(DnsRawPackage package, bool isQuery, bool enablePadding, out ushort originalTxId)
 	{
+		byte[]? rented = PrepareOutboundFramedPacketRented(package, isQuery, enablePadding, out originalTxId, out int framedLength);
+		if (rented == null)
+			return null;
+
+		try
+		{
+			return rented.AsSpan(0, framedLength).ToArray();
+		}
+		finally
+		{
+			ArrayPool<byte>.Shared.Return(rented);
+		}
+	}
+
+	/// <summary>
+	///   ArrayPool-backed variant of <see cref="PrepareOutboundFramedPacket"/>.
+	///   Caller MUST return the returned array to <see cref="ArrayPool{T}.Shared"/> when done.
+	/// </summary>
+	internal static byte[]? PrepareOutboundFramedPacketRented(DnsRawPackage package, bool isQuery, bool enablePadding, out ushort originalTxId, out int framedLength)
+	{
 		originalTxId = 0;
+		framedLength = 0;
 
 		int msgLen = package.Length;
 		if (msgLen < MinimumDnsMessageLength || msgLen > ushort.MaxValue)
@@ -241,15 +263,10 @@ internal static class DoQMessageHelper
 		if (rawSegment.Count < expectedCount)
 			return null;
 
-		byte[] framed = new byte[expectedCount];
-		rawSegment.AsSpan(0, expectedCount).CopyTo(framed);
+		ReadOnlySpan<byte> rawMsgSpan = rawSegment.AsSpan(2, msgLen);
+		originalTxId = BinaryPrimitives.ReadUInt16BigEndian(rawMsgSpan);
 
-		originalTxId = BinaryPrimitives.ReadUInt16BigEndian(framed.AsSpan(2, 2));
-		// RFC 9250 Section 4.2.1: DNS Message ID MUST be set to 0
-		framed[2] = 0;
-		framed[3] = 0;
-
-		var validation = ValidateWireMessage(framed.AsSpan(2), requireZeroMessageId: true);
+		var validation = ValidateWireMessage(rawMsgSpan, requireZeroMessageId: false);
 		if (!validation.IsValid)
 			return null;
 
@@ -258,71 +275,108 @@ internal static class DoQMessageHelper
 			if (validation.HasTsig)
 				return null;
 
-			byte[]? stripped = StripTcpKeepAlive(framed.AsSpan(2));
+			byte[]? stripped = StripTcpKeepAlive(rawMsgSpan);
 			if (stripped == null)
 				return null;
 
-			framed = stripped;
-			validation = ValidateWireMessage(framed.AsSpan(2), requireZeroMessageId: true);
+			ReadOnlySpan<byte> strippedMsgSpan = stripped.AsSpan(2);
+			validation = ValidateWireMessage(strippedMsgSpan, requireZeroMessageId: true);
 			if (!validation.IsValid || validation.HasTcpKeepAlive)
 				return null;
+
+			if (!enablePadding || validation.HasTsig || validation.HasPadding)
+			{
+				framedLength = stripped.Length;
+				byte[] rented = ArrayPool<byte>.Shared.Rent(framedLength);
+				stripped.CopyTo(rented, 0);
+				return rented;
+			}
+
+			int strippedBlockSize = isQuery ? QueryPaddingBlockSize : ResponsePaddingBlockSize;
+			return ApplyPaddingRented(strippedMsgSpan, validation, strippedBlockSize, out framedLength);
 		}
 
 		if (!enablePadding || validation.HasTsig || validation.HasPadding)
-			return framed;
+		{
+			framedLength = expectedCount;
+			byte[] rented = ArrayPool<byte>.Shared.Rent(framedLength);
+			rawSegment.AsSpan(0, expectedCount).CopyTo(rented);
+			rented[2] = 0;
+			rented[3] = 0;
+			return rented;
+		}
 
 		int blockSize = isQuery ? QueryPaddingBlockSize : ResponsePaddingBlockSize;
-		return ApplyPadding(framed, validation, blockSize);
+		return ApplyPaddingRented(rawMsgSpan, validation, blockSize, out framedLength);
 	}
 
 	public static bool ValidateDnsPayloadSemantics(byte[] wireMessage)
+		=> ValidateDnsPayloadSemantics(new ArraySegment<byte>(wireMessage), out _);
+
+	public static bool ValidateDnsPayloadSemantics(ArraySegment<byte> wireMessage)
+		=> ValidateDnsPayloadSemantics(wireMessage, out _);
+
+	internal static bool ValidateDnsPayloadSemantics(ArraySegment<byte> wireMessage, out DnsMessageBase? parsedMessage)
 	{
 		try
 		{
-			_ = DnsMessageBase.CreateByFlag(wireMessage, null, null);
+			parsedMessage = DnsMessageBase.CreateByFlag(wireMessage, null, null);
 			return true;
 		}
 		catch
 		{
+			parsedMessage = null;
 			return false;
 		}
 	}
 
 	private static byte[]? StripTcpKeepAlive(ReadOnlySpan<byte> wireMessage)
 	{
+		DnsRawPackage? encoded = null;
 		try
 		{
 			var parsed = DnsMessageBase.CreateByFlag(wireMessage.ToArray(), null, null);
 			if (parsed.EDnsOptions != null)
 			{
-				parsed.EDnsOptions.Options.RemoveAll(o => o.Type == EDnsOptionType.TcpKeepAlive);
+				for (int i = parsed.EDnsOptions.Options.Count - 1; i >= 0; i--)
+				{
+					if (parsed.EDnsOptions.Options[i].Type == EDnsOptionType.TcpKeepAlive)
+						parsed.EDnsOptions.Options.RemoveAt(i);
+				}
 			}
 			parsed.TransactionID = 0;
-			var encoded = parsed.Encode(null, false, out _);
+			encoded = parsed.Encode(null, false, out _);
 			return encoded.ToArraySegment(true).ToArray();
 		}
 		catch
 		{
 			return null;
 		}
+		finally
+		{
+			encoded?.ReturnPooledBuffer();
+		}
 	}
 
-	private static byte[] ApplyPadding(byte[] framed, in WireValidationResult info, int blockSize)
+	private static byte[] ApplyPaddingRented(ReadOnlySpan<byte> msgSpan, in WireValidationResult info, int blockSize, out int framedLength)
 	{
-		int msgLen = framed.Length - 2;
+		int msgLen = msgSpan.Length;
 
 		if (!info.HasOpt)
 		{
 			const int newOptAndPaddingHeader = 11 + 4;
 			if (msgLen + newOptAndPaddingHeader > ushort.MaxValue)
-				return framed;
+				return RentCopyZeroId(msgSpan, out framedLength);
 
 			int targetMsgLen = AlignUpClamped(msgLen + newOptAndPaddingHeader, blockSize);
 			int padDataLen = targetMsgLen - (msgLen + newOptAndPaddingHeader);
 
-			byte[] padded = new byte[2 + targetMsgLen];
+			framedLength = 2 + targetMsgLen;
+			byte[] padded = ArrayPool<byte>.Shared.Rent(framedLength);
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(0, 2), (ushort) targetMsgLen);
-			framed.AsSpan(2).CopyTo(padded.AsSpan(2));
+			msgSpan.CopyTo(padded.AsSpan(2));
+			padded[2] = 0;
+			padded[3] = 0;
 
 			// Increment ARCOUNT (header bytes 10..11, offset +2 for frame prefix)
 			ushort arCount = BinaryPrimitives.ReadUInt16BigEndian(padded.AsSpan(2 + 10, 2));
@@ -341,6 +395,10 @@ internal static class DoQMessageHelper
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(pos, 2), (ushort) EDnsOptionType.Padding);
 			pos += 2;
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(pos, 2), (ushort) padDataLen);
+			pos += 2;
+
+			if (padDataLen > 0)
+				padded.AsSpan(pos, padDataLen).Clear();
 
 			return padded;
 		}
@@ -349,14 +407,17 @@ internal static class DoQMessageHelper
 		{
 			const int paddingOptionHeader = 4;
 			if (msgLen + paddingOptionHeader > ushort.MaxValue)
-				return framed;
+				return RentCopyZeroId(msgSpan, out framedLength);
 
 			int targetMsgLen = AlignUpClamped(msgLen + paddingOptionHeader, blockSize);
 			int padDataLen = targetMsgLen - (msgLen + paddingOptionHeader);
 
-			byte[] padded = new byte[2 + targetMsgLen];
+			framedLength = 2 + targetMsgLen;
+			byte[] padded = ArrayPool<byte>.Shared.Rent(framedLength);
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(0, 2), (ushort) targetMsgLen);
-			framed.AsSpan(2).CopyTo(padded.AsSpan(2));
+			msgSpan.CopyTo(padded.AsSpan(2));
+			padded[2] = 0;
+			padded[3] = 0;
 
 			int rdLenFrameOffset = 2 + info.OptRdLengthOffset;
 			ushort oldRdLen = BinaryPrimitives.ReadUInt16BigEndian(padded.AsSpan(rdLenFrameOffset, 2));
@@ -366,24 +427,52 @@ internal static class DoQMessageHelper
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(pos, 2), (ushort) EDnsOptionType.Padding);
 			pos += 2;
 			BinaryPrimitives.WriteUInt16BigEndian(padded.AsSpan(pos, 2), (ushort) padDataLen);
+			pos += 2;
+
+			if (padDataLen > 0)
+				padded.AsSpan(pos, padDataLen).Clear();
 
 			return padded;
 		}
 
 		// Slow path: OPT exists in the middle of Additional section (e.g. followed by glue records)
-		return ApplyPaddingViaReencode(framed, blockSize);
+		byte[] unpaddedCopy = new byte[2 + msgLen];
+		BinaryPrimitives.WriteUInt16BigEndian(unpaddedCopy.AsSpan(0, 2), (ushort) msgLen);
+		msgSpan.CopyTo(unpaddedCopy.AsSpan(2));
+		unpaddedCopy[2] = 0;
+		unpaddedCopy[3] = 0;
+
+		byte[] reencoded = ApplyPaddingViaReencode(unpaddedCopy, blockSize);
+		framedLength = reencoded.Length;
+		byte[] rentedResult = ArrayPool<byte>.Shared.Rent(framedLength);
+		reencoded.CopyTo(rentedResult, 0);
+		return rentedResult;
+	}
+
+	private static byte[] RentCopyZeroId(ReadOnlySpan<byte> msgSpan, out int framedLength)
+	{
+		int msgLen = msgSpan.Length;
+		framedLength = 2 + msgLen;
+		byte[] copy = ArrayPool<byte>.Shared.Rent(framedLength);
+		BinaryPrimitives.WriteUInt16BigEndian(copy.AsSpan(0, 2), (ushort) msgLen);
+		msgSpan.CopyTo(copy.AsSpan(2));
+		copy[2] = 0;
+		copy[3] = 0;
+		return copy;
 	}
 
 	private static byte[] ApplyPaddingViaReencode(byte[] framed, int blockSize)
 	{
+		DnsRawPackage? baseline = null;
+		DnsRawPackage? reencoded = null;
 		try
 		{
-			var parsed = DnsMessageBase.CreateByFlag(framed.AsSpan(2).ToArray(), null, null);
+			var parsed = DnsMessageBase.CreateByFlag(new ArraySegment<byte>(framed, 2, framed.Length - 2), null, null);
 			if (parsed.EDnsOptions == null)
 				return framed;
 
 			// Compute unpadded encoded length first
-			var baseline = parsed.Encode(null, false, out _);
+			baseline = parsed.Encode(null, false, out _);
 			int baseLen = baseline.Length;
 			const int paddingOptionHeader = 4;
 			if (baseLen + paddingOptionHeader > ushort.MaxValue)
@@ -395,7 +484,7 @@ internal static class DoQMessageHelper
 			var padOption = new PaddingOption(new byte[padDataLen]);
 			parsed.EDnsOptions.Options.Add(padOption);
 
-			var reencoded = parsed.Encode(null, false, out _);
+			reencoded = parsed.Encode(null, false, out _);
 			if (reencoded.Length > ushort.MaxValue)
 			{
 				parsed.EDnsOptions.Options.Remove(padOption);
@@ -406,6 +495,8 @@ internal static class DoQMessageHelper
 			int delta = targetMsgLen - reencoded.Length;
 			if (delta != 0 && padDataLen + delta >= 0)
 			{
+				reencoded.ReturnPooledBuffer();
+				reencoded = null;
 				parsed.EDnsOptions.Options.Remove(padOption);
 				parsed.EDnsOptions.Options.Add(new PaddingOption(new byte[padDataLen + delta]));
 				reencoded = parsed.Encode(null, false, out _);
@@ -416,6 +507,11 @@ internal static class DoQMessageHelper
 		catch
 		{
 			return framed;
+		}
+		finally
+		{
+			baseline?.ReturnPooledBuffer();
+			reencoded?.ReturnPooledBuffer();
 		}
 	}
 

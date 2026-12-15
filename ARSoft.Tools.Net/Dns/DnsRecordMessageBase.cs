@@ -30,6 +30,13 @@ namespace ARSoft.Tools.Net.Dns;
 [JsonConverter(typeof(Rfc8427JsonConverter<DnsRecordMessageBase>))]
 public abstract class DnsRecordMessageBase : DnsMessageBase
 {
+	protected DnsRecordMessageBase()
+		: base() { }
+
+	private protected DnsRecordMessageBase(bool initializeTransactionId)
+		: base(initializeTransactionId) { }
+
+	internal override List<DnsQuestion>? ReuseQuestionList => Questions;
 	/// <summary>
 	///   Gets or sets the Operation Code (OPCODE)
 	/// </summary>
@@ -56,21 +63,38 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 
 	protected override void ParseAnswerSection(IList<byte> data, ref int currentPosition, int recordCount)
 	{
-		AnswerRecords = ParseRecordSection(data, ref currentPosition, recordCount);
+		if (recordCount > 0)
+		{
+			if (AnswerRecords.Count > 0)
+				AnswerRecords.Clear();
+			AnswerRecords.EnsureCapacity(recordCount);
+			ParseRecordSectionInto(AnswerRecords, data, ref currentPosition, recordCount);
+		}
 	}
 
 	protected override void ParseAuthoritySection(IList<byte> data, ref int currentPosition, int recordCount)
 	{
-		AuthorityRecords = ParseRecordSection(data, ref currentPosition, recordCount);
+		if (recordCount > 0)
+		{
+			if (AuthorityRecords.Count > 0)
+				AuthorityRecords.Clear();
+			AuthorityRecords.EnsureCapacity(recordCount);
+			ParseRecordSectionInto(AuthorityRecords, data, ref currentPosition, recordCount);
+		}
 	}
 
 	protected override int GetSectionsMaxLength()
 	{
-		return 12
-		       + Questions.Sum(question => question.MaximumLength)
-		       + AnswerRecords.Sum(record => record.MaximumLength)
-		       + AuthorityRecords.Sum(record => record.MaximumLength)
-		       + AdditionalRecords.Sum(record => record.MaximumLength);
+		int total = 12;
+		for (int i = 0; i < Questions.Count; i++)
+			total += Questions[i].MaximumLength;
+		for (int i = 0; i < AnswerRecords.Count; i++)
+			total += AnswerRecords[i].MaximumLength;
+		for (int i = 0; i < AuthorityRecords.Count; i++)
+			total += AuthorityRecords[i].MaximumLength;
+		for (int i = 0; i < AdditionalRecords.Count; i++)
+			total += AdditionalRecords[i].MaximumLength;
+		return total;
 	}
 
 	protected override void EncodeSections(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort> domainNames)
@@ -80,24 +104,24 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 		EncodeUShort(messageData, ref currentPosition, (ushort) AuthorityRecords.Count);
 		EncodeUShort(messageData, ref currentPosition, (ushort) AdditionalRecords.Count);
 
-		foreach (DnsQuestion question in Questions)
+		for (int i = 0; i < Questions.Count; i++)
 		{
-			question.Encode(messageData, ref currentPosition, domainNames);
+			Questions[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		foreach (DnsRecordBase record in AnswerRecords)
+		for (int i = 0; i < AnswerRecords.Count; i++)
 		{
-			record.Encode(messageData, ref currentPosition, domainNames);
+			AnswerRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		foreach (DnsRecordBase record in AuthorityRecords)
+		for (int i = 0; i < AuthorityRecords.Count; i++)
 		{
-			record.Encode(messageData, ref currentPosition, domainNames);
+			AuthorityRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		foreach (DnsRecordBase record in AdditionalRecords)
+		for (int i = 0; i < AdditionalRecords.Count; i++)
 		{
-			record.Encode(messageData, ref currentPosition, domainNames);
+			AdditionalRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 	}
 

@@ -24,10 +24,9 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
-using Org.BouncyCastle.Crypto.Prng;
-using Org.BouncyCastle.Security;
 using static ARSoft.Tools.Net.Dns.DnsServer;
 
 namespace ARSoft.Tools.Net.Dns
@@ -52,8 +51,6 @@ namespace ARSoft.Tools.Net.Dns
 				Message = message;
 			}
 		}
-
-		private static readonly SecureRandom _secureRandom = new(new CryptoApiRandomGenerator());
 
 		private readonly List<DnsClientEndpointInfo> _endpointInfos;
 
@@ -116,7 +113,7 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			if (message.TransactionID == 0)
 			{
-				message.TransactionID = (ushort) _secureRandom.Next(1, 0xffff);
+				message.TransactionID = (ushort) RandomNumberGenerator.GetInt32(1, 0xffff);
 			}
 
 			if (Is0x20ValidationEnabled)
@@ -143,163 +140,230 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			var package = PrepareMessage(query, out var tsigKeySelector, out var tsigOriginalMac);
 
-			TMessage? response = null;
-			HashSet<(IClientTransport Transport, DnsClientEndpointInfo Endpoint)>? skipReconnectPairs = null;
-
-			foreach (var attempt in GetConnectionAttempts(package, query.IsReliableSendingRequested))
+			try
 			{
-				if (token.IsCancellationRequested)
-					break;
+				TMessage? response = null;
+				HashSet<(IClientTransport Transport, DnsClientEndpointInfo Endpoint)>? skipReconnectPairs = null;
+				bool isReliableRequested = query.IsReliableSendingRequested;
 
-				if (!attempt.IsPooled && skipReconnectPairs != null && skipReconnectPairs.Contains((attempt.Transport, attempt.Endpoint)))
-					continue;
-
-				IClientConnection? connection = null;
-
-				try
+				for (int pass = 0; pass < 2; pass++)
 				{
-					connection = await attempt.ConnectFactory(token);
+					bool isPooledPass = pass == 0;
 
-					if (connection == null)
-						continue;
-
-					var receivedMessage = await SendMessageAsync<TMessage>(package, connection, tsigKeySelector, tsigOriginalMac, token);
-
-					if ((receivedMessage != null) && ValidateResponse(query, receivedMessage.Message))
+					for (int ti = 0; ti < _transports.Length; ti++)
 					{
-						connection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
-
-						if (receivedMessage.Message.ReturnCode == ReturnCode.ServerFailure)
-						{
-							response = receivedMessage.Message;
-							if (attempt.IsPooled)
-							{
-								skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
-								skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
-							}
+						var transport = _transports[ti];
+						if (isPooledPass && !transport.SupportsPooledConnections)
 							continue;
-						}
 
-						if (!receivedMessage.Message.IsReliableResendingRequested)
-							return receivedMessage.Message;
+						if (package.Length > transport.MaximumAllowedQuerySize)
+							continue;
 
-						var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize >= package.Length && t != connection.Transport);
+						if (isReliableRequested && !transport.SupportsReliableTransfer)
+							continue;
 
-						if (resendTransport != null)
+						for (int ei = 0; ei < _endpointInfos.Count; ei++)
 						{
-							using (var resendConnection = await resendTransport.ConnectAsync(new DnsClientEndpointInfo(false, receivedMessage.ResponderAddress.Address, receivedMessage.LocalAddress.Address), QueryTimeout, token))
+							if (token.IsCancellationRequested)
+								return response;
+
+							var endpointInfo = _endpointInfos[ei];
+
+							if (!isPooledPass && skipReconnectPairs != null && skipReconnectPairs.Contains((transport, endpointInfo)))
+								continue;
+
+							IClientConnection? connection = null;
+
+							try
 							{
-								if (resendConnection == null)
+								if (transport is IValueTaskClientTransport vtTransport)
 								{
-									response = receivedMessage.Message;
+									connection = isPooledPass
+										? await vtTransport.GetPooledConnectionValueTaskAsync(endpointInfo, token)
+										: await vtTransport.ConnectValueTaskAsync(endpointInfo, QueryTimeout, token);
 								}
 								else
 								{
-									var resendResponse = await SendMessageAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
+									connection = isPooledPass
+										? await transport.GetPooledConnectionAsync(endpointInfo, token)
+										: await transport.ConnectAsync(endpointInfo, QueryTimeout, token);
+								}
 
-									if ((resendResponse != null)
-									    && ValidateResponse(query, resendResponse.Message)
-									    && ((resendResponse.Message.ReturnCode != ReturnCode.ServerFailure)))
+								if (connection == null)
+									continue;
+
+								var receivedMessage = await SendMessageCoreAsync<TMessage>(package, connection, tsigKeySelector, tsigOriginalMac, token);
+
+								if ((receivedMessage != null) && ValidateResponse(query, receivedMessage.Message))
+								{
+									connection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
+
+									if (receivedMessage.Message.ReturnCode == ReturnCode.ServerFailure)
 									{
-										resendConnection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
-										return resendResponse.Message;
-									}
-									else
-									{
-										resendConnection.MarkFaulty();
 										response = receivedMessage.Message;
+										if (isPooledPass)
+										{
+											skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+											skipReconnectPairs.Add((transport, endpointInfo));
+										}
+										continue;
+									}
+
+									if (!receivedMessage.Message.IsReliableResendingRequested)
+										return receivedMessage.Message;
+
+									var resendTransport = FindReliableResendTransport(package.Length, connection.Transport);
+
+									if (resendTransport != null)
+									{
+										var resendEndpoint = new DnsClientEndpointInfo(false, receivedMessage.ResponderAddress.Address, receivedMessage.LocalAddress.Address);
+										using (var resendConnection = resendTransport is IValueTaskClientTransport vtResend
+											       ? await vtResend.ConnectValueTaskAsync(resendEndpoint, QueryTimeout, token)
+											       : await resendTransport.ConnectAsync(resendEndpoint, QueryTimeout, token))
+										{
+											if (resendConnection == null)
+											{
+												response = receivedMessage.Message;
+											}
+											else
+											{
+												var resendResponse = await SendMessageCoreAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
+
+												if ((resendResponse != null)
+												    && ValidateResponse(query, resendResponse.Message)
+												    && ((resendResponse.Message.ReturnCode != ReturnCode.ServerFailure)))
+												{
+													resendConnection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
+													return resendResponse.Message;
+												}
+												else
+												{
+													resendConnection.MarkFaulty();
+													response = receivedMessage.Message;
+												}
+											}
+										}
+									}
+								}
+								else
+								{
+									connection.MarkFaulty();
+									if (isPooledPass && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
+									{
+										skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+										skipReconnectPairs.Add((transport, endpointInfo));
 									}
 								}
 							}
+							catch (Exception e)
+							{
+								Trace.TraceError("Error on dns query: " + e);
+								connection?.MarkFaulty();
+								if (isPooledPass && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
+								{
+									skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
+									skipReconnectPairs.Add((transport, endpointInfo));
+								}
+							}
+							finally
+							{
+								connection?.Dispose();
+							}
+
+							if (token.IsCancellationRequested)
+								return response;
 						}
 					}
-					else
-					{
-						connection.MarkFaulty();
-						if (attempt.IsPooled && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
-						{
-							skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
-							skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
-						}
-					}
-				}
-				catch (Exception e)
-				{
-					Trace.TraceError("Error on dns query: " + e);
-					connection?.MarkFaulty();
-					if (attempt.IsPooled && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
-					{
-						skipReconnectPairs ??= new HashSet<(IClientTransport, DnsClientEndpointInfo)>();
-						skipReconnectPairs.Add((attempt.Transport, attempt.Endpoint));
-					}
-				}
-				finally
-				{
-					connection?.Dispose();
 				}
 
-				if (token.IsCancellationRequested)
-					break;
+				return response;
 			}
-
-			return response;
+			finally
+			{
+				package.ReturnPooledBuffer();
+			}
 		}
 
-		private IEnumerable<(bool IsPooled, IClientTransport Transport, DnsClientEndpointInfo Endpoint, Func<CancellationToken, Task<IClientConnection?>> ConnectFactory)> GetConnectionAttempts(DnsRawPackage package, bool isReliableTransportRequested)
+		private IClientTransport? FindReliableResendTransport(int packageLength, IClientTransport currentTransport)
 		{
-			foreach (var transport in _transports)
+			for (int i = 0; i < _transports.Length; i++)
 			{
-				if (transport.SupportsPooledConnections
-				    && package.Length <= transport.MaximumAllowedQuerySize
-				    && (!isReliableTransportRequested || transport.SupportsReliableTransfer))
-				{
-					foreach (var endpointInfo in _endpointInfos)
-					{
-						var t = transport;
-						var ep = endpointInfo;
-						yield return (true, t, ep, ct => t.GetPooledConnectionAsync(ep, ct));
-					}
-				}
+				var t = _transports[i];
+				if (t.SupportsReliableTransfer && t.MaximumAllowedQuerySize >= packageLength && t != currentTransport)
+					return t;
 			}
 
-			foreach (var transport in _transports)
-			{
-				if (package.Length <= transport.MaximumAllowedQuerySize
-				    && (!isReliableTransportRequested || transport.SupportsReliableTransfer))
-				{
-					foreach (var endpointInfo in _endpointInfos)
-					{
-						var t = transport;
-						var ep = endpointInfo;
-						yield return (false, t, ep, ct => t.ConnectAsync(ep, QueryTimeout, ct));
-					}
-				}
-			}
+			return null;
 		}
 
-		private async Task<ReceivedMessage<TMessage>?> SendMessageAsync<TMessage>(DnsRawPackage package, IClientConnection connection, SelectTsigKey? tsigKeySelector, byte[]? tsigOriginalMac, CancellationToken token)
+		private async ValueTask<ReceivedMessage<TMessage>?> SendMessageCoreAsync<TMessage>(DnsRawPackage package, IClientConnection connection, SelectTsigKey? tsigKeySelector, byte[]? tsigOriginalMac, CancellationToken token)
 			where TMessage : DnsMessageBase, new()
 		{
-			if (!await connection.SendAsync(package, token))
+			var vtConnection = connection as IValueTaskClientConnection;
+
+			bool sent = vtConnection != null
+				? await vtConnection.SendValueTaskAsync(package, token)
+				: await connection.SendAsync(package, token);
+			if (!sent)
 				return null;
 
-			var resultData = await connection.ReceiveAsync(package.MessageIdentification, token);
+			var resultData = vtConnection != null
+				? await vtConnection.ReceiveValueTaskAsync(package.MessageIdentification, token)
+				: await connection.ReceiveAsync(package.MessageIdentification, token);
 
 			if (resultData == null)
 				return null;
 
-			var response = DnsMessageBase.Parse<TMessage>(resultData.ToArraySegment(false), tsigKeySelector, tsigOriginalMac);
+			TMessage response;
+			IPEndPoint remoteEndpoint;
+			IPEndPoint localEndpoint;
+			try
+			{
+				remoteEndpoint = resultData.RemoteEndpoint;
+				localEndpoint = resultData.LocalEndpoint;
+				if (tsigOriginalMac == null && resultData.PreParsedMessage is TMessage preParsed && preParsed.TSigOptions == null)
+				{
+					response = preParsed;
+				}
+				else
+				{
+					response = DnsMessageBase.Parse<TMessage>(resultData.ToArraySegment(false), tsigKeySelector, tsigOriginalMac);
+				}
+			}
+			finally
+			{
+				resultData.ReturnPooledBuffer();
+			}
 
 			var isNextMessageWaiting = response.IsNextMessageWaiting(false);
 
 			while (isNextMessageWaiting)
 			{
-				resultData = await connection.ReceiveAsync(package.MessageIdentification, token);
+				resultData = vtConnection != null
+					? await vtConnection.ReceiveValueTaskAsync(package.MessageIdentification, token)
+					: await connection.ReceiveAsync(package.MessageIdentification, token);
 
 				if (resultData == null)
 					return null;
 
-				var nextResult = DnsMessageBase.Parse<TMessage>(resultData.ToArraySegment(false), tsigKeySelector, tsigOriginalMac);
+				TMessage nextResult;
+				try
+				{
+					remoteEndpoint = resultData.RemoteEndpoint;
+					localEndpoint = resultData.LocalEndpoint;
+					if (tsigOriginalMac == null && resultData.PreParsedMessage is TMessage preParsed && preParsed.TSigOptions == null)
+					{
+						nextResult = preParsed;
+					}
+					else
+					{
+						nextResult = DnsMessageBase.Parse<TMessage>(resultData.ToArraySegment(false), tsigKeySelector, tsigOriginalMac);
+					}
+				}
+				finally
+				{
+					resultData.ReturnPooledBuffer();
+				}
 
 				if (nextResult.ReturnCode == ReturnCode.ServerFailure)
 					return null;
@@ -308,7 +372,7 @@ namespace ARSoft.Tools.Net.Dns
 				isNextMessageWaiting = nextResult.IsNextMessageWaiting(true);
 			}
 
-			return new ReceivedMessage<TMessage>(resultData.RemoteEndpoint, resultData.LocalEndpoint, response);
+			return new ReceivedMessage<TMessage>(remoteEndpoint, localEndpoint, response);
 		}
 
 		protected async Task<List<TMessage>> SendMessageParallelAsync<TMessage>(TMessage message, CancellationToken token)
@@ -316,27 +380,34 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			var package = PrepareMessage(message, out var tsigKeySelector, out var tsigOriginalMac);
 
-			var multicastTransport = _transports.FirstOrDefault(t => t.SupportsMulticastTransfer);
+			try
+			{
+				var multicastTransport = _transports.FirstOrDefault(t => t.SupportsMulticastTransfer);
 
-			if (multicastTransport == null)
-				return new List<TMessage>();
+				if (multicastTransport == null)
+					return new List<TMessage>();
 
-			if (package.Length > multicastTransport.MaximumAllowedQuerySize)
-				throw new ArgumentException("Message exceeds maximum size");
+				if (package.Length > multicastTransport.MaximumAllowedQuerySize)
+					throw new ArgumentException("Message exceeds maximum size");
 
-			if (message.IsReliableSendingRequested)
-				throw new NotSupportedException("Sending reliable messages is not supported in multicast mode");
+				if (message.IsReliableSendingRequested)
+					throw new NotSupportedException("Sending reliable messages is not supported in multicast mode");
 
-			var results = new BlockingCollection<TMessage>();
-			var cancellationTokenSource = new CancellationTokenSource();
+				var results = new BlockingCollection<TMessage>();
+				using var cancellationTokenSource = new CancellationTokenSource();
 
-			cancellationTokenSource.CancelAfter(QueryTimeout);
+				cancellationTokenSource.CancelAfter(QueryTimeout);
 
-			var tasks = _endpointInfos.Select(x => SendMessageParallelAsync(multicastTransport, x, message, package, tsigKeySelector, tsigOriginalMac, results, CancellationTokenSource.CreateLinkedTokenSource(token, cancellationTokenSource.Token).Token)).ToArray();
+				var tasks = _endpointInfos.Select(x => SendMessageParallelAsync(multicastTransport, x, message, package, tsigKeySelector, tsigOriginalMac, results, CancellationTokenSource.CreateLinkedTokenSource(token, cancellationTokenSource.Token).Token)).ToArray();
 
-			await Task.WhenAll(tasks);
+				await Task.WhenAll(tasks);
 
-			return results.ToList();
+				return results.ToList();
+			}
+			finally
+			{
+				package.ReturnPooledBuffer();
+			}
 		}
 
 		private async Task SendMessageParallelAsync<TMessage>(IClientTransport transport, DnsClientEndpointInfo endpointInfo, TMessage query, DnsRawPackage package, SelectTsigKey? tsigKeySelector, byte[]? tsigOriginalMac, BlockingCollection<TMessage> results, CancellationToken token)
@@ -361,6 +432,8 @@ namespace ARSoft.Tools.Net.Dns
 						continue;
 
 					TMessage result;
+					IPEndPoint remoteEndpoint = response.RemoteEndpoint;
+					IPEndPoint localEndpoint = response.LocalEndpoint;
 
 					try
 					{
@@ -371,6 +444,10 @@ namespace ARSoft.Tools.Net.Dns
 						Trace.TraceError("Error on dns query: " + e);
 						continue;
 					}
+					finally
+					{
+						response.ReturnPooledBuffer();
+					}
 
 					if (!ValidateResponse(query, result))
 						continue;
@@ -378,10 +455,10 @@ namespace ARSoft.Tools.Net.Dns
 					if (result.ReturnCode == ReturnCode.ServerFailure)
 						continue;
 
-					var resendTransport = _transports.FirstOrDefault(t => t.SupportsReliableTransfer && t.MaximumAllowedQuerySize >= package.Length && t != connection.Transport);
+					var resendTransport = FindReliableResendTransport(package.Length, connection.Transport);
 					if (result.IsReliableResendingRequested && resendTransport != null)
 					{
-						ResendParallelMessageAsync(resendTransport, new DnsClientEndpointInfo(false, response.RemoteEndpoint.Address, response.LocalEndpoint.Address), query, package, tsigKeySelector, tsigOriginalMac, results, token).Start();
+						ResendParallelMessageAsync(resendTransport, new DnsClientEndpointInfo(false, remoteEndpoint.Address, localEndpoint.Address), query, package, tsigKeySelector, tsigOriginalMac, results, token).Start();
 					}
 					else
 					{
@@ -403,7 +480,7 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				connection = await transport.ConnectAsync(endpointInfo, QueryTimeout, token);
 
-				var response = await SendMessageAsync<TMessage>(package, connection!, tsigKeySelector, tsigOriginalMac, token);
+				var response = await SendMessageCoreAsync<TMessage>(package, connection!, tsigKeySelector, tsigOriginalMac, token);
 
 				if ((response != null)
 				    && ValidateResponse(query, response.Message))

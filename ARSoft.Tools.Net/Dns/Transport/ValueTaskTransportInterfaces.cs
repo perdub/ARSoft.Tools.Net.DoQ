@@ -1,0 +1,25 @@
+namespace ARSoft.Tools.Net.Dns;
+
+internal interface IValueTaskClientTransport
+{
+	ValueTask<IClientConnection?> ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default);
+	ValueTask<IClientConnection?> GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default);
+}
+
+internal interface IValueTaskClientConnection
+{
+	ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default);
+	ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default);
+}
+
+internal interface IValueTaskPipelineableClientConnection : IValueTaskClientConnection
+{
+	ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token = default);
+}
+
+internal interface IValueTaskServerConnection
+{
+	ValueTask<bool> InitializeValueTaskAsync(CancellationToken token = default);
+	ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(CancellationToken token = default);
+	ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default);
+}

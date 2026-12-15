@@ -50,6 +50,10 @@ public class DnsUpdateMessage : DnsMessageBase
 	///   Creates a new instance of the DnsUpdateMessage class
 	/// </summary>
 	public DnsUpdateMessage()
+		: this(initializeTransactionId: true) { }
+
+	internal DnsUpdateMessage(bool initializeTransactionId)
+		: base(initializeTransactionId)
 	{
 		OperationCodeInternal = OperationCode.Update;
 	}
@@ -86,7 +90,7 @@ public class DnsUpdateMessage : DnsMessageBase
 	/// <returns>A new instance of the DnsUpdateMessage as response to the current instance</returns>
 	public DnsUpdateMessage CreateResponseInstance()
 	{
-		DnsUpdateMessage result = new DnsUpdateMessage()
+		DnsUpdateMessage result = new DnsUpdateMessage(initializeTransactionId: false)
 		{
 			TransactionID = TransactionID,
 			IsEDnsEnabled = IsEDnsEnabled,

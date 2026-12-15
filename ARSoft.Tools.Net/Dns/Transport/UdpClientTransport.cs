@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -24,7 +26,7 @@ namespace ARSoft.Tools.Net.Dns
 	/// <summary>
 	///   A transport used by a client using udp communication
 	/// </summary>
-	public class UdpClientTransport : IClientTransport
+	public class UdpClientTransport : IClientTransport, IValueTaskClientTransport
 	{
 		/// <summary>
 		///   The default port of UDP DNS communication
@@ -69,7 +71,13 @@ namespace ARSoft.Tools.Net.Dns
 		/// <param name="queryTimeout">The query timeout in milliseconds</param>
 		/// <param name="token"> The token to monitor cancellation requests </param>
 		/// <returns>A connection to the specified server or null, if the connection could not be established</returns>
-		public async Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = new())
+		public Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = new())
+			=> ConnectInternalAsync(endpointInfo, queryTimeout, token).AsTask();
+
+		ValueTask<IClientConnection?> IValueTaskClientTransport.ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
+			=> ConnectInternalAsync(endpointInfo, queryTimeout, token);
+
+		private async ValueTask<IClientConnection?> ConnectInternalAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
 		{
 			Socket socket = new Socket(endpointInfo.LocalAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
 			{
@@ -79,12 +87,13 @@ namespace ARSoft.Tools.Net.Dns
 
 			try
 			{
-				await socket.ConnectAsync(endpointInfo.DestinationAddress, _port, token).AsTask().WithTimeout(queryTimeout, token);
+				await socket.ConnectAsync(endpointInfo.DestinationAddress, _port, token).WithTimeout(queryTimeout, token);
 
 				return new UdpClientConnection(this, endpointInfo, socket, queryTimeout);
 			}
 			catch
 			{
+				socket.TryDispose();
 				return null;
 			}
 		}
@@ -100,12 +109,17 @@ namespace ARSoft.Tools.Net.Dns
 			throw new NotSupportedException();
 		}
 
+		ValueTask<IClientConnection?> IValueTaskClientTransport.GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
+		{
+			throw new NotSupportedException();
+		}
+
 		void IDisposable.Dispose()
 		{
 			GC.SuppressFinalize(this);
 		}
 
-		private class UdpClientConnection : IClientConnection
+		private class UdpClientConnection : IClientConnection, IValueTaskClientConnection
 		{
 			private readonly UdpClientTransport _transport;
 			private readonly DnsClientEndpointInfo _endpointInfo;
@@ -122,11 +136,14 @@ namespace ARSoft.Tools.Net.Dns
 
 			public IClientTransport Transport => _transport;
 
-			public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+			public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+				=> SendValueTaskAsync(package, token).AsTask();
+
+			public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 			{
 				try
 				{
-					var sentBytes = await _socket.SendAsync(package.ToArraySegment(false), SocketFlags.None).WithTimeout(_queryTimeout, token);
+					var sentBytes = await _socket.SendAsync(package.PayloadMemory, SocketFlags.None, token).WithTimeout(_queryTimeout, token);
 
 					if (sentBytes < package.Length)
 					{
@@ -143,38 +160,54 @@ namespace ARSoft.Tools.Net.Dns
 				}
 			}
 
-			private async Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = new())
+			private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token)
 			{
-				var buffer = new byte[_socket.ReceiveBufferSize + DnsRawPackage.LENGTH_HEADER_LENGTH];
+				var buffer = ArrayPool<byte>.Shared.Rent(ushort.MaxValue + DnsRawPackage.LENGTH_HEADER_LENGTH);
 
 				try
 				{
-					var length = await _socket.ReceiveAsync(new ArraySegment<byte>(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, buffer.Length - DnsRawPackage.LENGTH_HEADER_LENGTH), SocketFlags.None).WithTimeout(_queryTimeout, token);
+					var length = await _socket.ReceiveAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, ushort.MaxValue), SocketFlags.None, token).WithTimeout(_queryTimeout, token);
 
 					if (length == 0)
 					{
+						ArrayPool<byte>.Shared.Return(buffer);
 						MarkFaulty();
 						return null;
 					}
 
-					DnsMessageBase.EncodeUShort(buffer, 0, (ushort) length);
+					BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) length);
 
-					return new DnsReceivedRawPackage(buffer, (IPEndPoint) _socket.RemoteEndPoint!, (IPEndPoint) _socket.LocalEndPoint!);
+					return new DnsReceivedRawPackage(buffer, length, (IPEndPoint) _socket.RemoteEndPoint!, (IPEndPoint) _socket.LocalEndPoint!, isPooled: true);
 				}
 				catch
 				{
+					ArrayPool<byte>.Shared.Return(buffer);
 					MarkFaulty();
 					return null;
 				}
 			}
 
-			public async Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token)
+			public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token)
+				=> ReceiveValueTaskAsync(identification, token).AsTask();
+
+			public async ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 			{
 				DnsReceivedRawPackage? package;
-				while ((package = await ReceiveAsync(token)) != null)
+				while ((package = await ReceiveSingleValueTaskAsync(token)) != null)
 				{
-					if (package.MessageIdentification.Equals(identification))
-						return package;
+					try
+					{
+						if (package.MessageIdentification.Equals(identification))
+							return package;
+					}
+					catch
+					{
+						package.ReturnPooledBuffer();
+						MarkFaulty();
+						return null;
+					}
+
+					package.ReturnPooledBuffer();
 				}
 
 				return null;

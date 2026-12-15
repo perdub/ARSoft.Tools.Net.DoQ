@@ -26,6 +26,8 @@ namespace ARSoft.Tools.Net.Dns
 	/// </summary>
 	public class DnsReceivedRawPackage : DnsRawPackage
 	{
+		internal DnsMessageBase? PreParsedMessage { get; set; }
+
 		/// <summary>
 		///   Gets the local endpoint, where the package was received
 		/// </summary>
@@ -44,6 +46,13 @@ namespace ARSoft.Tools.Net.Dns
 		/// <param name="localEndpoint"> The local endpoint, where the package was received </param>
 		public DnsReceivedRawPackage(byte[] buffer, IPEndPoint remoteEndpoint, IPEndPoint localEndpoint)
 			: base(buffer)
+		{
+			RemoteEndpoint = remoteEndpoint;
+			LocalEndpoint = localEndpoint;
+		}
+
+		internal DnsReceivedRawPackage(byte[] pooledBuffer, int length, IPEndPoint remoteEndpoint, IPEndPoint localEndpoint, bool isPooled)
+			: base(new ArraySegment<byte>(pooledBuffer, 0, LENGTH_HEADER_LENGTH + length), length, isPooled ? pooledBuffer : null)
 		{
 			RemoteEndpoint = remoteEndpoint;
 			LocalEndpoint = localEndpoint;

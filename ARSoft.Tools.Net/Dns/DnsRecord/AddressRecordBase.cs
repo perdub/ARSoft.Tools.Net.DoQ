@@ -37,7 +37,22 @@ namespace ARSoft.Tools.Net.Dns
 		protected AddressRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{
-			Address = new IPAddress(DnsMessageBase.ParseByteData(resultData, ref currentPosition, MaximumRecordDataLength));
+			int expectedLength = MaximumRecordDataLength;
+			if (length != expectedLength)
+				throw new FormatException($"Invalid address record length: {length}");
+
+			if (resultData is byte[] byteArray)
+			{
+				Address = new IPAddress(byteArray.AsSpan(currentPosition, expectedLength));
+			}
+			else if (resultData is ArraySegment<byte> arraySegment)
+			{
+				Address = new IPAddress(arraySegment.AsSpan(currentPosition, expectedLength));
+			}
+			else
+			{
+				Address = new IPAddress(DnsMessageBase.ParseByteData(resultData, ref currentPosition, expectedLength));
+			}
 		}
 
 		protected AddressRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, DomainName origin, string[] stringRepresentation)
@@ -62,7 +77,15 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected internal override void EncodeRecordData(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 		{
-			DnsMessageBase.EncodeByteArray(messageData, ref currentPosition, Address.GetAddressBytes());
+			Span<byte> addrBytes = stackalloc byte[16];
+			if (Address.TryWriteBytes(addrBytes, out int bytesWritten))
+			{
+				DnsMessageBase.EncodeByteSpan(messageData, ref currentPosition, addrBytes.Slice(0, bytesWritten));
+			}
+			else
+			{
+				DnsMessageBase.EncodeByteArray(messageData, ref currentPosition, Address.GetAddressBytes());
+			}
 		}
 	}
 }

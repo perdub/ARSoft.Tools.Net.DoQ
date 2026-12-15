@@ -24,7 +24,7 @@ namespace ARSoft.Tools.Net.Dns;
 /// <summary>
 ///   Abstract implementation of a pipelined client transport
 /// </summary>
-public abstract class PipelinedClientTransportBase : IClientTransport
+public abstract class PipelinedClientTransportBase : IClientTransport, IValueTaskClientTransport
 {
 	private readonly Dictionary<IPAddress, Task<PipelinedClientConnection?>> _pool = new();
 	private readonly int _port;
@@ -61,7 +61,13 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 	/// <param name="queryTimeout">The query timeout in milliseconds</param>
 	/// <param name="token"> The token to monitor cancellation requests </param>
 	/// <returns>A connection to the specified server or null, if the connection could not be established</returns>
-	public async Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
+	public Task<IClientConnection?> ConnectAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
+		=> ConnectValueTaskAsync(endpointInfo, queryTimeout, token).AsTask();
+
+	ValueTask<IClientConnection?> IValueTaskClientTransport.ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
+		=> ConnectValueTaskAsync(endpointInfo, queryTimeout, token);
+
+	internal ValueTask<IClientConnection?> ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token = default)
 	{
 		if (endpointInfo.IsMulticast)
 			throw new NotSupportedException("Multicast is not supported on pipelined transports");
@@ -85,6 +91,26 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 			}
 		}
 
+		if (connectTask.IsCompletedSuccessfully)
+		{
+			var con = connectTask.Result;
+			if (con == null || !con.IsAlive)
+			{
+				lock (_pool)
+				{
+					if (_pool.TryGetValue(endpointInfo.DestinationAddress, out var poolTask) && connectTask == poolTask)
+						_pool.Remove(endpointInfo.DestinationAddress);
+				}
+			}
+
+			return new ValueTask<IClientConnection?>(con);
+		}
+
+		return AwaitConnectAsync(endpointInfo, connectTask, token);
+	}
+
+	private async ValueTask<IClientConnection?> AwaitConnectAsync(DnsClientEndpointInfo endpointInfo, Task<PipelinedClientConnection?> connectTask, CancellationToken token)
+	{
 		var con = await connectTask.WaitAsync(token);
 		if (con == null || !con.IsAlive)
 		{
@@ -112,7 +138,13 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 	/// <param name="endpointInfo">The endpoint of the connection</param>
 	/// <param name="token"> The token to monitor cancellation requests </param>
 	/// <returns>A pooled connection or null, if no connection to the specified endpoint exists in the pool</returns>
-	public async Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
+	public Task<IClientConnection?> GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
+		=> GetPooledConnectionValueTaskAsync(endpointInfo, token).AsTask();
+
+	ValueTask<IClientConnection?> IValueTaskClientTransport.GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
+		=> GetPooledConnectionValueTaskAsync(endpointInfo, token);
+
+	internal ValueTask<IClientConnection?> GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
 	{
 		Task<PipelinedClientConnection?>? connectTask;
 
@@ -140,15 +172,21 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 					// ignored
 				}
 
-				return null;
+				return new ValueTask<IClientConnection?>(result: null);
 			}
 		}
 
 		if (connectTask == null)
-			return null;
+			return new ValueTask<IClientConnection?>(result: null);
 
-		return await connectTask.WaitAsync(token);
+		if (connectTask.IsCompletedSuccessfully)
+			return new ValueTask<IClientConnection?>(connectTask.Result);
+
+		return AwaitPooledConnectionAsync(connectTask, token);
 	}
+
+	private static async ValueTask<IClientConnection?> AwaitPooledConnectionAsync(Task<PipelinedClientConnection?> connectTask, CancellationToken token)
+		=> await connectTask.WaitAsync(token);
 
 	private void RemoveFromPool(PipelinedClientConnection connection)
 	{
@@ -174,7 +212,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 		}
 	}
 
-	private class PipelinedClientConnection : IClientConnection
+	private class PipelinedClientConnection : IClientConnection, IValueTaskClientConnection
 	{
 		private readonly PipelinedClientTransportBase _transport;
 		private readonly IPipelineableClientConnection _connection;
@@ -199,23 +237,32 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 		public bool IsAlive => _connection.IsAlive;
 
 		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			lock (_connection)
 			{
 				_idleTcs.Pause();
-				return _connection.SendAsync(package, token);
+				if (_connection is IValueTaskClientConnection vtConn)
+					return vtConn.SendValueTaskAsync(package, token);
+
+				return new ValueTask<bool>(_connection.SendAsync(package, token));
 			}
 		}
 
 		private async Task ReceiveTaskProcInternal()
 		{
 			var isDone = false;
+			var vtPipe = _connection as IValueTaskPipelineableClientConnection;
 
 			_idleTcs.Pause();
 
 			while (!isDone)
 			{
-				var package = await _connection.ReceiveAsync(_globalReceiveCts.Token);
+				var package = vtPipe != null
+					? await vtPipe.ReceiveSingleValueTaskAsync(_globalReceiveCts.Token)
+					: await _connection.ReceiveAsync(_globalReceiveCts.Token);
 
 				if (package == null)
 				{
@@ -223,7 +270,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 					{
 						foreach (var kvp in _receivers)
 						{
-							kvp.Value.SetResult(null);
+							kvp.Value.TrySetResult(null);
 						}
 
 						_receivers.Clear();
@@ -232,11 +279,32 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 				}
 				else
 				{
+					DnsMessageIdentification? packageId;
+					try
+					{
+						packageId = package.MessageIdentification;
+					}
+					catch
+					{
+						package.ReturnPooledBuffer();
+						MarkFaulty();
+						lock (_receivers)
+						{
+							foreach (var kvp in _receivers)
+							{
+								kvp.Value.TrySetResult(null);
+							}
+
+							_receivers.Clear();
+						}
+						return;
+					}
+
 					TaskCompletionSource<DnsReceivedRawPackage?>? tcs;
 
 					lock (_receivers)
 					{
-						_receivers.Remove(package.MessageIdentification, out tcs);
+						_receivers.Remove(packageId, out tcs);
 
 						if (_receivers.Count == 0)
 						{
@@ -245,12 +313,35 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 						}
 					}
 
-					tcs?.SetResult(package);
+					if (tcs == null || !tcs.TrySetResult(package))
+					{
+						package.ReturnPooledBuffer();
+					}
 				}
 			}
 		}
 
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
+		{
+			var tcs = RegisterReceiver(identification);
+
+			if (token.CanBeCanceled)
+				token.Register(CancelReceiveAsync, Tuple.Create(identification, tcs));
+
+			return tcs.Task;
+		}
+
+		public ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
+		{
+			var tcs = RegisterReceiver(identification);
+
+			if (!token.CanBeCanceled)
+				return new ValueTask<DnsReceivedRawPackage?>(tcs.Task);
+
+			return AwaitReceiveWithCancellationAsync(identification, tcs, token);
+		}
+
+		private TaskCompletionSource<DnsReceivedRawPackage?> RegisterReceiver(DnsMessageIdentification identification)
 		{
 			var tcs = new TaskCompletionSource<DnsReceivedRawPackage?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -271,10 +362,13 @@ public abstract class PipelinedClientTransportBase : IClientTransport
 			if (startReceiver)
 				Task.Run(ReceiveTaskProcInternal).ConfigureAwait(false);
 
-			if (token.CanBeCanceled)
-				token.Register(CancelReceiveAsync, Tuple.Create(identification, tcs));
+			return tcs;
+		}
 
-			return tcs.Task;
+		private async ValueTask<DnsReceivedRawPackage?> AwaitReceiveWithCancellationAsync(DnsMessageIdentification identification, TaskCompletionSource<DnsReceivedRawPackage?> tcs, CancellationToken token)
+		{
+			using var _ = token.Register(CancelReceiveAsync, Tuple.Create(identification, tcs));
+			return await tcs.Task;
 		}
 
 		private void CancelReceiveAsync(object? state, CancellationToken token)

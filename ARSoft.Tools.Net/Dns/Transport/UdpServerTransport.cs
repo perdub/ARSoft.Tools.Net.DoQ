@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -30,6 +32,9 @@ public class UdpServerTransport : IServerTransport
 	///   The default port of UDP DNS communication
 	/// </summary>
 	public const int DEFAULT_PORT = 53;
+
+	private static readonly IPEndPoint _anyIPv4 = new(IPAddress.Any, 0);
+	private static readonly IPEndPoint _anyIPv6 = new(IPAddress.IPv6Any, 0);
 
 	private readonly IPEndPoint _endpoint;
 	private readonly int _timeout;
@@ -100,24 +105,25 @@ public class UdpServerTransport : IServerTransport
 	/// <returns>A new connection to a client or null, if no connection could not be established</returns>
 	public async Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
 	{
+		var buffer = ArrayPool<byte>.Shared.Rent(DefaultAllowedResponseSize + DnsRawPackage.LENGTH_HEADER_LENGTH);
 		try
 		{
-			var buffer = new byte[DefaultAllowedResponseSize + DnsRawPackage.LENGTH_HEADER_LENGTH];
 			var udpMessage = await _socket.ReceiveMessageFromAsync(
-				new ArraySegment<byte>(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, buffer.Length - DnsRawPackage.LENGTH_HEADER_LENGTH),
+				new ArraySegment<byte>(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, DefaultAllowedResponseSize),
 				SocketFlags.None,
-				new IPEndPoint(_endpoint.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0), token);
+				_endpoint.AddressFamily == AddressFamily.InterNetwork ? _anyIPv4 : _anyIPv6, token);
 
-			DnsMessageBase.EncodeUShort(buffer, 0, (ushort) udpMessage.ReceivedBytes);
+			BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) udpMessage.ReceivedBytes);
 
 			return new UdpServerConnection(
 				this,
-				new DnsReceivedRawPackage(buffer, (IPEndPoint) udpMessage.RemoteEndPoint, _endpoint),
+				new DnsReceivedRawPackage(buffer, udpMessage.ReceivedBytes, (IPEndPoint) udpMessage.RemoteEndPoint, _endpoint, isPooled: true),
 				_socket,
 				_timeout);
 		}
 		catch
 		{
+			ArrayPool<byte>.Shared.Return(buffer);
 			return null;
 		}
 	}
@@ -127,7 +133,7 @@ public class UdpServerTransport : IServerTransport
 		_socket.TryDispose();
 	}
 
-	private class UdpServerConnection : IServerConnection
+	private class UdpServerConnection : IServerConnection, IValueTaskServerConnection
 	{
 		private readonly UdpServerTransport _transport;
 		private readonly Socket _socket;
@@ -149,17 +155,31 @@ public class UdpServerTransport : IServerTransport
 			return Task.FromResult(true);
 		}
 
+		public ValueTask<bool> InitializeValueTaskAsync(CancellationToken token = default)
+		{
+			return new ValueTask<bool>(true);
+		}
+
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token)
 		{
 			CanRead = false;
 			return Task.FromResult<DnsReceivedRawPackage?>(_receivedRawPackage);
 		}
 
-		public async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+		public ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(CancellationToken token = default)
+		{
+			CanRead = false;
+			return new ValueTask<DnsReceivedRawPackage?>(_receivedRawPackage);
+		}
+
+		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			try
 			{
-				var sentBytes = await _socket.SendToAsync(package.ToArraySegment(false), SocketFlags.None, _receivedRawPackage.RemoteEndpoint, token).AsTask().WithTimeout(_timeout, token);
+				var sentBytes = await _socket.SendToAsync(package.PayloadMemory, SocketFlags.None, _receivedRawPackage.RemoteEndpoint, token).WithTimeout(_timeout, token);
 
 				return sentBytes == package.Length;
 			}
@@ -175,6 +195,9 @@ public class UdpServerTransport : IServerTransport
 
 		public bool CanRead { get; private set; } = true;
 
-		public void Dispose() { }
+		public void Dispose()
+		{
+			_receivedRawPackage.ReturnPooledBuffer();
+		}
 	}
 }

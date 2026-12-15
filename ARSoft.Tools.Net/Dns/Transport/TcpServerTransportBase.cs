@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -123,9 +125,10 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 	/// <summary>
 	///   The connection which is used to the server using TCP communication
 	/// </summary>
-	protected abstract class TcpServerConnectionBase : IServerConnection
+	protected abstract class TcpServerConnectionBase : IServerConnection, IValueTaskServerConnection
 	{
 		protected readonly TTransport TransportInternal;
+		private readonly byte[] _lengthBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
 		private Stream? _stream;
 
 		protected TcpClient Client { get; }
@@ -156,7 +159,10 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 		/// <summary>
 		///   Initializes the connection before it can be used for sending/receiving data
 		/// </summary>
-		public async Task<bool> InitializeAsync(CancellationToken token)
+		public Task<bool> InitializeAsync(CancellationToken token)
+			=> InitializeValueTaskAsync(token).AsTask();
+
+		public virtual async ValueTask<bool> InitializeValueTaskAsync(CancellationToken token = default)
 		{
 			_stream = await GetStreamFromClientAsync(token);
 			return _stream != null;
@@ -167,30 +173,39 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 		/// </summary>
 		/// <param name="token"> The token to monitor cancellation requests </param>
 		/// <returns>A raw package sent by the client</returns>
-		public virtual async Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = default)
+		public virtual Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = default)
+			=> ReceiveValueTaskAsync(token).AsTask();
+
+		public virtual async ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(CancellationToken token = default)
 		{
+			byte[]? requestBuffer = null;
 			try
 			{
-				var requestBuffer = new byte[2];
-				if (!await TryReadAsync(requestBuffer, TransportInternal.KeepAlive, token)) // client disconnected while reading or timeout
+				if (!await TryReadAsync(_lengthBuffer.AsMemory(), TransportInternal.KeepAlive, token)) // client disconnected while reading or timeout
 					return null;
 
-				var offset = 0;
-				int requestLength = DnsMessageBase.ParseUShort(requestBuffer, ref offset);
+				int requestLength = BinaryPrimitives.ReadUInt16BigEndian(_lengthBuffer);
 
-				requestBuffer = new byte[requestLength + DnsRawPackage.LENGTH_HEADER_LENGTH];
-				if (!await TryReadAsync(new ArraySegment<byte>(requestBuffer, DnsRawPackage.LENGTH_HEADER_LENGTH, requestLength), TransportInternal.Timeout, token)) // client disconnected while reading or timeout
+				requestBuffer = ArrayPool<byte>.Shared.Rent(requestLength + DnsRawPackage.LENGTH_HEADER_LENGTH);
+				BinaryPrimitives.WriteUInt16BigEndian(requestBuffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) requestLength);
+
+				if (!await TryReadAsync(requestBuffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, requestLength), TransportInternal.Timeout, token)) // client disconnected while reading or timeout
+				{
+					ArrayPool<byte>.Shared.Return(requestBuffer);
 					return null;
+				}
 
-				return new DnsReceivedRawPackage(requestBuffer, RemoteEndPoint, LocalEndPoint);
+				return new DnsReceivedRawPackage(requestBuffer, requestLength, RemoteEndPoint, LocalEndPoint, isPooled: true);
 			}
 			catch
 			{
+				if (requestBuffer != null)
+					ArrayPool<byte>.Shared.Return(requestBuffer);
 				return null;
 			}
 		}
 
-		private async Task<bool> TryReadAsync(ArraySegment<byte> buffer, int timeout, CancellationToken token)
+		private async ValueTask<bool> TryReadAsync(Memory<byte> buffer, int timeout, CancellationToken token)
 		{
 			if (_stream == null)
 				return false;
@@ -198,12 +213,12 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 			try
 			{
 				var readBytes = 0;
-				while (readBytes < buffer.Count)
+				while (readBytes < buffer.Length)
 				{
 					if (token.IsCancellationRequested || !Client.IsConnected())
 						return false;
 
-					var newReadBytes = await _stream.ReadAsync(buffer.Array!, buffer.Offset + readBytes, buffer.Count - readBytes, token).WithTimeout(timeout, token);
+					var newReadBytes = await _stream.ReadAsync(buffer.Slice(readBytes), token).WithTimeout(timeout, token);
 
 					if (newReadBytes == 0) // timeout
 						return false;
@@ -225,14 +240,17 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 		/// <param name="package">The package, which should be sent to the client</param>
 		/// <param name="token"> The token to monitor cancellation requests </param>
 		/// <returns>true, of the package could be sent to the client; otherwise, false</returns>
-		public virtual async Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+		public virtual Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
+			=> SendValueTaskAsync(package, token).AsTask();
+
+		public virtual async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			if (_stream == null)
 				return false;
 
 			try
 			{
-				await _stream.WriteAsync(package.ToArraySegment(true), token);
+				await _stream.WriteAsync(package.FramedMemory, token);
 				return true;
 			}
 			catch

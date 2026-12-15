@@ -16,6 +16,8 @@
 // limitations under the License.
 #endregion
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Text;
 
@@ -33,16 +35,40 @@ public class DnsRawPackage
 	public const int LENGTH_HEADER_LENGTH = sizeof(ushort);
 
 	private readonly ArraySegment<byte> _dataWithLengthHeader;
+	private byte[]? _pooledBuffer;
+	private DnsMessageIdentification? _messageIdentification;
 
 	/// <summary>
 	///   The identification of the dns message
 	/// </summary>
-	public DnsMessageIdentification MessageIdentification { get; }
+	public DnsMessageIdentification MessageIdentification => _messageIdentification ?? InitializeMessageIdentification();
+
+	private DnsMessageIdentification InitializeMessageIdentification()
+	{
+		var parsed = DnsMessageIdentification.Parse(_dataWithLengthHeader.AsSpan(LENGTH_HEADER_LENGTH));
+		return Interlocked.CompareExchange(ref _messageIdentification, parsed, null) ?? parsed;
+	}
 
 	/// <summary>
 	///   Gets the length of the raw DNS package without length header
 	/// </summary>
 	public int Length { get; }
+
+	private int EffectivePayloadLength => Math.Min(Length, Math.Max(0, _dataWithLengthHeader.Count - LENGTH_HEADER_LENGTH));
+
+	internal ReadOnlySpan<byte> PayloadSpan => _dataWithLengthHeader.AsSpan(LENGTH_HEADER_LENGTH, EffectivePayloadLength);
+
+	internal ReadOnlyMemory<byte> PayloadMemory => _dataWithLengthHeader.AsMemory(LENGTH_HEADER_LENGTH, EffectivePayloadLength);
+
+	internal ReadOnlyMemory<byte> FramedMemory
+	{
+		get
+		{
+			var payloadLen = EffectivePayloadLength;
+			BinaryPrimitives.WriteUInt16BigEndian(_dataWithLengthHeader.AsSpan(0, LENGTH_HEADER_LENGTH), (ushort) payloadLen);
+			return _dataWithLengthHeader.AsMemory(0, LENGTH_HEADER_LENGTH + payloadLen);
+		}
+	}
 
 	/// <summary>
 	///   Creates a new instance of the DnsRawPackage class
@@ -50,17 +76,33 @@ public class DnsRawPackage
 	/// <param name="buffer"> Raw data of the DNS package including the length header</param>
 	public DnsRawPackage(byte[] buffer)
 	{
-		var tmp = 0;
-		Length = DnsMessageBase.ParseUShort(buffer, ref tmp);
-		MessageIdentification = DnsMessageIdentification.Parse(buffer[LENGTH_HEADER_LENGTH..]);
+		ArgumentNullException.ThrowIfNull(buffer);
+		if (buffer.Length < LENGTH_HEADER_LENGTH + 12)
+			throw new ArgumentException("Buffer is too short for a DNS message.", nameof(buffer));
+
+		Length = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(0, LENGTH_HEADER_LENGTH));
 		_dataWithLengthHeader = buffer;
 	}
 
 	internal DnsRawPackage(ArraySegment<byte> data, int length)
+		: this(data, length, null)
+	{
+	}
+
+	internal DnsRawPackage(ArraySegment<byte> data, int length, byte[]? pooledBuffer)
 	{
 		Length = length;
-		MessageIdentification = DnsMessageIdentification.Parse(data[LENGTH_HEADER_LENGTH..]);
 		_dataWithLengthHeader = data;
+		_pooledBuffer = pooledBuffer;
+	}
+
+	internal void ReturnPooledBuffer()
+	{
+		var buf = Interlocked.Exchange(ref _pooledBuffer, null);
+		if (buf != null)
+		{
+			ArrayPool<byte>.Shared.Return(buf);
+		}
 	}
 
 	/// <summary>
@@ -72,7 +114,7 @@ public class DnsRawPackage
 	{
 		if (includeLengthHeader)
 		{
-			DnsMessageBase.EncodeUShort(_dataWithLengthHeader, 0, (ushort) Length);
+			BinaryPrimitives.WriteUInt16BigEndian(_dataWithLengthHeader.AsSpan(0, LENGTH_HEADER_LENGTH), (ushort) Length);
 			return _dataWithLengthHeader;
 		}
 		else

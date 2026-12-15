@@ -81,7 +81,7 @@ namespace ARSoft.Tools.Net
 			{
 				if (client.Connected)
 				{
-					byte[] b = new byte[1];
+					Span<byte> b = stackalloc byte[1];
 					try
 					{
 						if (client.Client.Receive(b, SocketFlags.Peek) == 0)

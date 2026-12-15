@@ -137,7 +137,9 @@ public class HttpsServerTransport : IServerTransport
 
 		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
 		{
-			return Task.FromResult(_tcs.TrySetResult(package));
+			var detached = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH + package.Length];
+			package.FramedMemory.Span.CopyTo(detached);
+			return Task.FromResult(_tcs.TrySetResult(new DnsRawPackage(detached, package.Length)));
 		}
 	}
 }
