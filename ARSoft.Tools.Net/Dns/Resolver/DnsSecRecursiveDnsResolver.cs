@@ -160,11 +160,15 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	{
 		for (; resolveContext.QueryCount <= MaximumReferralCount; resolveContext.QueryCount++)
 		{
-			DnsMessage? msg = await new DnsClient(GetBestNameservers(recordType == RecordType.Ds ? name.GetParentName() : name), _transports, false, QueryTimeout)
+			DnsMessage? msg;
+			using (var client = new DnsClient(GetBestNameservers(recordType == RecordType.Ds ? name.GetParentName() : name), _transports, false, QueryTimeout)
 			{
 				IsResponseValidationEnabled = IsResponseValidationEnabled,
 				Is0x20ValidationEnabled = Is0x20ValidationEnabled
-			}.ResolveAsync(name, recordType, recordClass, _dnsSecQueryOptions, token);
+			})
+			{
+				msg = await client.ResolveAsync(name, recordType, recordClass, _dnsSecQueryOptions, token);
+			}
 
 			if ((msg != null) && ((msg.ReturnCode == ReturnCode.NoError) || (msg.ReturnCode == ReturnCode.NxDomain)))
 			{

@@ -236,6 +236,11 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
+		protected internal override bool TryEncodeRecordDataSpan(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		{
+			return Options == null || Options.Count == 0;
+		}
+
 		protected override bool AvoidRfc8427Cleartext => true;
 	}
 }

@@ -40,6 +40,13 @@ public class DnsQuestion : DnsMessageEntryBase, IEquatable<DnsQuestion>
 
 	internal override int MaximumLength => Name.MaximumRecordDataLength + 6;
 
+	internal void Encode(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames)
+	{
+		DnsMessageBase.EncodeDomainNameSpan(messageData, ref currentPosition, Name, domainNames, false);
+		DnsMessageBase.EncodeUShortSpan(messageData, ref currentPosition, (ushort) RecordType);
+		DnsMessageBase.EncodeUShortSpan(messageData, ref currentPosition, (ushort) RecordClass);
+	}
+
 	internal void Encode(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames)
 	{
 		DnsMessageBase.EncodeDomainName(messageData, ref currentPosition, Name, domainNames, false);

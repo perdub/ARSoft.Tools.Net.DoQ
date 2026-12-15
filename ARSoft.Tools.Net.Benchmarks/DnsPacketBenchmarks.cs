@@ -103,7 +103,7 @@ public class DnsPacketBenchmarks
 	[BenchmarkCategory("Server_Receive_Parse_CreateResp_Encode")]
 	public int ServerParseAndEncode_Optimized()
 	{
-		var query = (DnsMessage) DnsMessageBase.CreateByFlag(_smallQueryWire, null, null);
+		var query = (DnsMessage) DnsMessageBase.CreateByFlag(new ArraySegment<byte>(_smallQueryWire), null, null);
 		var resp = query.CreateResponseInstance();
 		resp.ReturnCode = ReturnCode.NoError;
 		resp.AnswerRecords.Add(new ARecord(resp.Questions[0].Name, 60, _responseIp));

@@ -38,7 +38,7 @@ namespace ARSoft.Tools.Net.Dns
 
 	public abstract class DnsClientBase : IDisposable
 	{
-		private class ReceivedMessage<TMessage>
+		private readonly struct ReceivedMessage<TMessage>
 		{
 			public IPEndPoint ResponderAddress { get; }
 			public IPEndPoint LocalAddress { get; }
@@ -63,6 +63,9 @@ namespace ARSoft.Tools.Net.Dns
 
 			_transports = transports;
 			_disposeTransports = disposeTransports;
+
+			if (!disposeTransports)
+				GC.SuppressFinalize(this);
 
 			_endpointInfos = GetEndpointInfos(servers);
 		}
@@ -192,9 +195,9 @@ namespace ARSoft.Tools.Net.Dns
 								if (connection == null)
 									continue;
 
-								var receivedMessage = await SendMessageCoreAsync<TMessage>(package, connection, tsigKeySelector, tsigOriginalMac, token);
+								var maybeReceived = await SendMessageCoreAsync<TMessage>(package, connection, tsigKeySelector, tsigOriginalMac, token);
 
-								if ((receivedMessage != null) && ValidateResponse(query, receivedMessage.Message))
+								if (maybeReceived is { } receivedMessage && ValidateResponse(query, receivedMessage.Message))
 								{
 									connection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
 
@@ -227,9 +230,9 @@ namespace ARSoft.Tools.Net.Dns
 											}
 											else
 											{
-												var resendResponse = await SendMessageCoreAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
+												var maybeResend = await SendMessageCoreAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
 
-												if ((resendResponse != null)
+												if ((maybeResend is { } resendResponse)
 												    && ValidateResponse(query, resendResponse.Message)
 												    && ((resendResponse.Message.ReturnCode != ReturnCode.ServerFailure)))
 												{
@@ -480,9 +483,9 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				connection = await transport.ConnectAsync(endpointInfo, QueryTimeout, token);
 
-				var response = await SendMessageCoreAsync<TMessage>(package, connection!, tsigKeySelector, tsigOriginalMac, token);
+				var maybeResponse = await SendMessageCoreAsync<TMessage>(package, connection!, tsigKeySelector, tsigOriginalMac, token);
 
-				if ((response != null)
+				if ((maybeResponse is { } response)
 				    && ValidateResponse(query, response.Message))
 				{
 					results.Add(response.Message, token);
@@ -505,45 +508,96 @@ namespace ARSoft.Tools.Net.Dns
 
 		private List<DnsClientEndpointInfo> GetEndpointInfos(IEnumerable<IPAddress> servers)
 		{
-			servers = servers.OrderBy(s => s.AddressFamily == AddressFamily.InterNetworkV6 ? 0 : 1).ToList();
+			bool hasMulticast = false;
+			int capacity = 0;
 
-			List<DnsClientEndpointInfo> endpointInfos;
-			if (servers.Any(s => s.IsMulticast()))
+			if (servers is IReadOnlyList<IPAddress> roList)
 			{
-				var localIPs = NetworkInterface.GetAllNetworkInterfaces()
-					.Where(n => n.SupportsMulticast && (n.OperationalStatus == OperationalStatus.Up) && (n.NetworkInterfaceType != NetworkInterfaceType.Loopback))
-					.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => a.Address))
-					.Where(a => !IPAddress.IsLoopback(a) && ((a.AddressFamily == AddressFamily.InterNetwork) || a.IsIPv6LinkLocal))
-					.ToList();
-
-				endpointInfos = servers
-					.SelectMany(
-						s =>
-						{
-							if (s.IsMulticast())
-							{
-								return localIPs
-									.Where(l => l.AddressFamily == s.AddressFamily)
-									.Select(l => new DnsClientEndpointInfo(true, s, l));
-							}
-							else
-							{
-								return new[]
-								{
-									new DnsClientEndpointInfo(false, s, s.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any)
-								};
-							}
-						}).ToList();
+				capacity = roList.Count;
+				for (int i = 0; i < capacity; i++)
+				{
+					if (roList[i].IsMulticast())
+					{
+						hasMulticast = true;
+						break;
+					}
+				}
 			}
 			else
 			{
-				endpointInfos = servers
-					.Where(x => IsIPv6Enabled || (x.AddressFamily == AddressFamily.InterNetwork))
-					.Select(s => new DnsClientEndpointInfo(false, s, s.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any))
-					.ToList();
+				foreach (var s in servers)
+				{
+					capacity++;
+					if (s.IsMulticast())
+						hasMulticast = true;
+				}
 			}
 
-			return endpointInfos;
+			if (!hasMulticast)
+			{
+				var endpointInfos = new List<DnsClientEndpointInfo>(capacity);
+				int v6InsertIndex = 0;
+
+				if (servers is IReadOnlyList<IPAddress> ro)
+				{
+					for (int i = 0; i < ro.Count; i++)
+					{
+						var s = ro[i];
+						if (s.AddressFamily == AddressFamily.InterNetworkV6)
+						{
+							if (IsIPv6Enabled)
+								endpointInfos.Insert(v6InsertIndex++, new DnsClientEndpointInfo(false, s, IPAddress.IPv6Any));
+						}
+						else
+						{
+							endpointInfos.Add(new DnsClientEndpointInfo(false, s, IPAddress.Any));
+						}
+					}
+				}
+				else
+				{
+					foreach (var s in servers)
+					{
+						if (s.AddressFamily == AddressFamily.InterNetworkV6)
+						{
+							if (IsIPv6Enabled)
+								endpointInfos.Insert(v6InsertIndex++, new DnsClientEndpointInfo(false, s, IPAddress.IPv6Any));
+						}
+						else
+						{
+							endpointInfos.Add(new DnsClientEndpointInfo(false, s, IPAddress.Any));
+						}
+					}
+				}
+
+				return endpointInfos;
+			}
+
+			var sortedServers = servers.OrderBy(s => s.AddressFamily == AddressFamily.InterNetworkV6 ? 0 : 1).ToList();
+			var localIPs = NetworkInterface.GetAllNetworkInterfaces()
+				.Where(n => n.SupportsMulticast && (n.OperationalStatus == OperationalStatus.Up) && (n.NetworkInterfaceType != NetworkInterfaceType.Loopback))
+				.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => a.Address))
+				.Where(a => !IPAddress.IsLoopback(a) && ((a.AddressFamily == AddressFamily.InterNetwork) || a.IsIPv6LinkLocal))
+				.ToList();
+
+			return sortedServers
+				.SelectMany(
+					s =>
+					{
+						if (s.IsMulticast())
+						{
+							return localIPs
+								.Where(l => l.AddressFamily == s.AddressFamily)
+								.Select(l => new DnsClientEndpointInfo(true, s, l));
+						}
+						else
+						{
+							return new[]
+							{
+								new DnsClientEndpointInfo(false, s, s.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any)
+							};
+						}
+					}).ToList();
 		}
 
 		private static bool IsIPv6Enabled { get; } = IsAnyIPv6Configured();

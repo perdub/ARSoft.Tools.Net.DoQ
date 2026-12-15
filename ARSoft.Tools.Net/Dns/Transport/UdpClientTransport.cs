@@ -64,6 +64,9 @@ namespace ARSoft.Tools.Net.Dns
 			_port = port;
 		}
 
+		private const int MaxUdpReceiveBufferSize = 65536;
+		private const int MaxUdpReceivePayloadSize = MaxUdpReceiveBufferSize - DnsRawPackage.LENGTH_HEADER_LENGTH;
+
 		/// <summary>
 		///   Creates a new connection to a server
 		/// </summary>
@@ -77,8 +80,11 @@ namespace ARSoft.Tools.Net.Dns
 		ValueTask<IClientConnection?> IValueTaskClientTransport.ConnectValueTaskAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
 			=> ConnectInternalAsync(endpointInfo, queryTimeout, token);
 
-		private async ValueTask<IClientConnection?> ConnectInternalAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
+		private ValueTask<IClientConnection?> ConnectInternalAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
 		{
+			if (token.IsCancellationRequested)
+				return new ValueTask<IClientConnection?>(result: null);
+
 			Socket socket = new Socket(endpointInfo.LocalAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
 			{
 				ReceiveTimeout = queryTimeout,
@@ -87,14 +93,14 @@ namespace ARSoft.Tools.Net.Dns
 
 			try
 			{
-				await socket.ConnectAsync(endpointInfo.DestinationAddress, _port, token).WithTimeout(queryTimeout, token);
+				socket.Connect(endpointInfo.DestinationAddress, _port);
 
-				return new UdpClientConnection(this, endpointInfo, socket, queryTimeout);
+				return new ValueTask<IClientConnection?>(new UdpClientConnection(this, endpointInfo, socket, queryTimeout));
 			}
 			catch
 			{
 				socket.TryDispose();
-				return null;
+				return new ValueTask<IClientConnection?>(result: null);
 			}
 		}
 
@@ -162,11 +168,11 @@ namespace ARSoft.Tools.Net.Dns
 
 			private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token)
 			{
-				var buffer = ArrayPool<byte>.Shared.Rent(ushort.MaxValue + DnsRawPackage.LENGTH_HEADER_LENGTH);
+				var buffer = ArrayPool<byte>.Shared.Rent(MaxUdpReceiveBufferSize);
 
 				try
 				{
-					var length = await _socket.ReceiveAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, ushort.MaxValue), SocketFlags.None, token).WithTimeout(_queryTimeout, token);
+					var length = await _socket.ReceiveAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, MaxUdpReceivePayloadSize), SocketFlags.None, token).WithTimeout(_queryTimeout, token);
 
 					if (length == 0)
 					{

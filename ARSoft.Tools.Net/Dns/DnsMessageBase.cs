@@ -329,55 +329,163 @@ namespace ARSoft.Tools.Net.Dns
 		public TSigRecord? TSigOptions { get; set; }
 		#endregion
 
+		internal static DnsMessageBase CreateByFlag(byte[] package, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
+			return CreateByFlagSpan(package.AsSpan(), package, null, tsigKeySelector, originalMac);
+		}
+
+		internal static DnsMessageBase CreateByFlag(ArraySegment<byte> package, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
+			return CreateByFlagSpan(package.AsSpan(), null, package, tsigKeySelector, originalMac);
+		}
+
 		internal static DnsMessageBase CreateByFlag(IList<byte> package, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
 		{
+			if (package is byte[] arr)
+				return CreateByFlag(arr, tsigKeySelector, originalMac);
+			if (package is ArraySegment<byte> seg)
+				return CreateByFlagSpan(seg.AsSpan(), package, null, tsigKeySelector, originalMac);
+
 			var flagPosition = 2;
 			var flags = ParseUShort(package, ref flagPosition);
 
-			DnsMessageBase res;
-
-			switch ((OperationCode) ((flags & 0x7800) >> 11))
+			DnsMessageBase res = (OperationCode) ((flags & 0x7800) >> 11) switch
 			{
-				case OperationCode.Update:
-					res = new DnsUpdateMessage(initializeTransactionId: false);
-					break;
-
-				default:
-					res = new DnsMessage(initializeTransactionId: false);
-					break;
-			}
+				OperationCode.Update => new DnsUpdateMessage(initializeTransactionId: false),
+				_ => new DnsMessage(initializeTransactionId: false)
+			};
 
 			res.ParseInternal(package, tsigKeySelector, originalMac);
+			return res;
+		}
 
+		private static DnsMessageBase CreateByFlagSpan(ReadOnlySpan<byte> span, IList<byte>? dataList, ArraySegment<byte>? segment, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
+			if (span.Length < 12)
+				throw new ArgumentOutOfRangeException(nameof(span), "DNS header requires at least 12 bytes.");
+
+			ushort flags = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(2, 2));
+
+			DnsMessageBase res = (OperationCode) ((flags & 0x7800) >> 11) switch
+			{
+				OperationCode.Update => new DnsUpdateMessage(initializeTransactionId: false),
+				_ => new DnsMessage(initializeTransactionId: false)
+			};
+
+			res.ParseInternal(span, dataList, segment, tsigKeySelector, originalMac);
 			return res;
 		}
 
 		#region Parsing
+		internal static TMessage Parse<TMessage>(byte[] package)
+			where TMessage : DnsMessageBase, new()
+		{
+			return Parse<TMessage>(package, null, null);
+		}
+
+		internal static TMessage Parse<TMessage>(ArraySegment<byte> package)
+			where TMessage : DnsMessageBase, new()
+		{
+			return Parse<TMessage>(package, null, null);
+		}
+
 		internal static TMessage Parse<TMessage>(IList<byte> package)
 			where TMessage : DnsMessageBase, new()
 		{
 			return Parse<TMessage>(package, null, null);
 		}
 
+		internal static TMessage Parse<TMessage>(byte[] data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+			where TMessage : DnsMessageBase, new()
+		{
+			var result = CreateEmptyForParsing<TMessage>();
+			result.ParseInternal(data.AsSpan(), data, null, tsigKeySelector, originalMac);
+			return result;
+		}
+
+		internal static TMessage Parse<TMessage>(ArraySegment<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+			where TMessage : DnsMessageBase, new()
+		{
+			var result = CreateEmptyForParsing<TMessage>();
+			result.ParseInternal(data.AsSpan(), null, data, tsigKeySelector, originalMac);
+			return result;
+		}
+
 		internal static TMessage Parse<TMessage>(IList<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
 			where TMessage : DnsMessageBase, new()
 		{
-			TMessage result;
-			if (typeof(TMessage) == typeof(DnsMessage))
-			{
-				result = (TMessage) (object) new DnsMessage(initializeTransactionId: false);
-			}
-			else if (typeof(TMessage) == typeof(DnsUpdateMessage))
-			{
-				result = (TMessage) (object) new DnsUpdateMessage(initializeTransactionId: false);
-			}
+			if (data is byte[] arr)
+				return Parse<TMessage>(arr, tsigKeySelector, originalMac);
+
+			var result = CreateEmptyForParsing<TMessage>();
+			if (data is ArraySegment<byte> seg)
+				result.ParseInternal(seg.AsSpan(), data, null, tsigKeySelector, originalMac);
 			else
+				result.ParseInternal(data, tsigKeySelector, originalMac);
+			return result;
+		}
+
+		private static TMessage CreateEmptyForParsing<TMessage>()
+			where TMessage : DnsMessageBase, new()
+		{
+			if (typeof(TMessage) == typeof(DnsMessage))
+				return (TMessage) (object) new DnsMessage(initializeTransactionId: false);
+			if (typeof(TMessage) == typeof(DnsUpdateMessage))
+				return (TMessage) (object) new DnsUpdateMessage(initializeTransactionId: false);
+			return new TMessage();
+		}
+
+		private void ParseInternal(ReadOnlySpan<byte> span, IList<byte>? dataList, ArraySegment<byte>? segment, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
+			int currentPosition = 0;
+
+			ParseHeaderSpan(span, ref currentPosition, out int questionCount, out int answerRecordCount, out int authorityRecordCount, out int additionalRecordCount);
+
+			var targetQuestions = ReuseQuestionList;
+			if (targetQuestions != null)
 			{
-				result = new TMessage();
+				if (questionCount > 0)
+				{
+					if (targetQuestions.Count > 0)
+						targetQuestions.Clear();
+					targetQuestions.EnsureCapacity(questionCount);
+					for (var i = 0; i < questionCount; i++)
+					{
+						targetQuestions.Add(DnsQuestion.Parse(span, ref currentPosition));
+					}
+				}
+			}
+			else if (questionCount > 0)
+			{
+				dataList ??= segment!.Value;
+				ParseQuestionSection(dataList, ref currentPosition, questionCount);
 			}
 
-			result.ParseInternal(data, tsigKeySelector, originalMac);
-			return result;
+			if (answerRecordCount > 0)
+			{
+				dataList ??= segment!.Value;
+				ParseAnswerSection(dataList, ref currentPosition, answerRecordCount);
+			}
+
+			if (authorityRecordCount > 0)
+			{
+				dataList ??= segment!.Value;
+				ParseAuthoritySection(dataList, ref currentPosition, authorityRecordCount);
+			}
+
+			if (additionalRecordCount > 0)
+			{
+				dataList ??= segment!.Value;
+				if (AdditionalRecords.Count > 0)
+					AdditionalRecords.Clear();
+				AdditionalRecords.EnsureCapacity(additionalRecordCount);
+				ParseRecordSectionInto(AdditionalRecords, dataList, ref currentPosition, additionalRecordCount);
+				ValidateTrailingTSig(dataList, tsigKeySelector, originalMac);
+			}
+			else if (AdditionalRecords.Count > 0)
+			{
+				AdditionalRecords.Clear();
+			}
 		}
 
 		private void ParseInternal(IList<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
@@ -395,12 +503,16 @@ namespace ARSoft.Tools.Net.Dns
 					AdditionalRecords.Clear();
 				AdditionalRecords.EnsureCapacity(additionalRecordCount);
 				ParseRecordSectionInto(AdditionalRecords, data, ref currentPosition, additionalRecordCount);
+				ValidateTrailingTSig(data, tsigKeySelector, originalMac);
 			}
 			else if (AdditionalRecords.Count > 0)
 			{
 				AdditionalRecords.Clear();
 			}
+		}
 
+		private void ValidateTrailingTSig(IList<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
 			if (AdditionalRecords.Count > 0)
 			{
 				int tSigPos = -1;
@@ -917,6 +1029,9 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected abstract void EncodeSections(IList<byte> messageData, ref int position, Dictionary<DomainName, ushort> domainNames);
 
+		internal virtual bool TryEncodeSectionsSpan(byte[] buffer, int messageOffset, int messageLength, ref int position, Dictionary<DomainName, ushort> domainNames)
+			=> false;
+
 		internal DnsRawPackage Encode(byte[]? originalTsigMac, bool isSubSequentResponse, out byte[]? newTSigMac)
 		{
 			int messageOffset = DnsRawPackage.LENGTH_HEADER_LENGTH;
@@ -951,14 +1066,19 @@ namespace ARSoft.Tools.Net.Dns
 
 			try
 			{
-				ArraySegment<byte> messageData = new ArraySegment<byte>(buffer, messageOffset, maxLength - messageOffset);
+				int messageLength = maxLength - messageOffset;
+				Span<byte> msgSpan = buffer.AsSpan(messageOffset, messageLength);
 
 				int currentMessageDataPosition = 0;
+				EncodeUShortSpan(msgSpan, ref currentMessageDataPosition, TransactionID);
+				EncodeUShortSpan(msgSpan, ref currentMessageDataPosition, Flags);
 
-				EncodeUShort(messageData, ref currentMessageDataPosition, TransactionID);
-				EncodeUShort(messageData, ref currentMessageDataPosition, Flags);
-
-				EncodeSections(messageData, ref currentMessageDataPosition, domainNames);
+				IList<byte>? boxedMessageData = null;
+				if (!TryEncodeSectionsSpan(buffer, messageOffset, messageLength, ref currentMessageDataPosition, domainNames))
+				{
+					boxedMessageData = new ArraySegment<byte>(buffer, messageOffset, messageLength);
+					EncodeSections(boxedMessageData, ref currentMessageDataPosition, domainNames);
+				}
 
 				if (TSigOptions == null)
 				{
@@ -968,30 +1088,32 @@ namespace ARSoft.Tools.Net.Dns
 				{
 					if (!IsQuery)
 					{
-						EncodeUShort(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, (ushort) originalTsigMac.Length);
+						BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, 2), (ushort) originalTsigMac.Length);
 						Buffer.BlockCopy(originalTsigMac, 0, buffer, DnsRawPackage.LENGTH_HEADER_LENGTH + 2, originalTsigMac.Length);
 					}
 
-					EncodeUShort(messageData, 0, TSigOptions.OriginalID);
+					boxedMessageData ??= new ArraySegment<byte>(buffer, messageOffset, messageLength);
+					BinaryPrimitives.WriteUInt16BigEndian(msgSpan.Slice(0, 2), TSigOptions.OriginalID);
 
 					int tsigVariablesPosition = currentMessageDataPosition;
 
 					if (isSubSequentResponse)
 					{
-						TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
-						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
+						TSigRecord.EncodeDateTime(boxedMessageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
+						EncodeUShortSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
 					}
 					else
 					{
-						EncodeDomainName(messageData, ref tsigVariablesPosition, TSigOptions.Name, null, false);
-						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.RecordClass);
-						EncodeInt(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.TimeToLive);
-						EncodeDomainName(messageData, ref tsigVariablesPosition, TSigAlgorithmHelper.GetDomainName(TSigOptions.Algorithm), null, false);
-						TSigRecord.EncodeDateTime(messageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
-						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
-						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.Error);
-						EncodeUShort(messageData, ref tsigVariablesPosition, (ushort) TSigOptions.OtherData.Length);
-						EncodeByteArray(messageData, ref tsigVariablesPosition, TSigOptions.OtherData);
+						EncodeDomainNameSpan(msgSpan, ref tsigVariablesPosition, TSigOptions.Name, null, false);
+						EncodeUShortSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.RecordClass);
+						EncodeIntSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.TimeToLive);
+						EncodeDomainNameSpan(msgSpan, ref tsigVariablesPosition, TSigAlgorithmHelper.GetDomainName(TSigOptions.Algorithm), null, false);
+						TSigRecord.EncodeDateTime(boxedMessageData, ref tsigVariablesPosition, TSigOptions.TimeSigned);
+						EncodeUShortSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.Fudge.TotalSeconds);
+						EncodeUShortSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.Error);
+						EncodeUShortSpan(msgSpan, ref tsigVariablesPosition, (ushort) TSigOptions.OtherData.Length);
+						TSigOptions.OtherData.CopyTo(msgSpan.Slice(tsigVariablesPosition));
+						tsigVariablesPosition += TSigOptions.OtherData.Length;
 					}
 
 					var hashAlgorithm = TSigAlgorithmHelper.GetHashAlgorithm(TSigOptions.Algorithm);
@@ -1012,10 +1134,10 @@ namespace ARSoft.Tools.Net.Dns
 						newTSigMac = Array.Empty<byte>();
 					}
 
-					EncodeUShort(messageData, 0, TransactionID);
-					EncodeUShort(messageData, 10, (ushort) (AdditionalRecords.Count + 1));
+					BinaryPrimitives.WriteUInt16BigEndian(msgSpan.Slice(0, 2), TransactionID);
+					BinaryPrimitives.WriteUInt16BigEndian(msgSpan.Slice(10, 2), (ushort) (AdditionalRecords.Count + 1));
 
-					TSigOptions.Encode(messageData, ref currentMessageDataPosition, domainNames, newTSigMac);
+					TSigOptions.Encode(boxedMessageData, ref currentMessageDataPosition, domainNames, newTSigMac);
 				}
 
 				int frameOffset = messageOffset - DnsRawPackage.LENGTH_HEADER_LENGTH;
@@ -1037,6 +1159,18 @@ namespace ARSoft.Tools.Net.Dns
 					_compressionDictionary ??= domainNames;
 				}
 			}
+		}
+
+		internal static void EncodeUShortSpan(Span<byte> buffer, ref int currentPosition, ushort value)
+		{
+			BinaryPrimitives.WriteUInt16BigEndian(buffer.Slice(currentPosition, 2), value);
+			currentPosition += 2;
+		}
+
+		internal static void EncodeIntSpan(Span<byte> buffer, ref int currentPosition, int value)
+		{
+			BinaryPrimitives.WriteInt32BigEndian(buffer.Slice(currentPosition, 4), value);
+			currentPosition += 4;
 		}
 
 		internal static void EncodeUShort(IList<byte> buffer, int currentPosition, ushort value)
@@ -1202,7 +1336,7 @@ namespace ARSoft.Tools.Net.Dns
 			EncodeDomainName(messageData, ref currentPosition, name.GetParentName(), domainNames, useCanonical);
 		}
 
-		private static void EncodeDomainNameSpan(Span<byte> dest, ref int currentPosition, DomainName name, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		internal static void EncodeDomainNameSpan(Span<byte> dest, ref int currentPosition, DomainName name, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 		{
 			string[] labels = name.Labels;
 			if (labels.Length == 0)
@@ -1274,7 +1408,7 @@ namespace ARSoft.Tools.Net.Dns
 			EncodeByteArray(messageData, ref currentPosition, textData, 0, blockLength);
 		}
 
-		private static void EncodeTextBlockSpan(Span<byte> dest, ref int currentPosition, string text)
+		internal static void EncodeTextBlockSpan(Span<byte> dest, ref int currentPosition, string text)
 		{
 			int byteCount = Encoding.ASCII.GetByteCount(text);
 			if (byteCount <= 255)

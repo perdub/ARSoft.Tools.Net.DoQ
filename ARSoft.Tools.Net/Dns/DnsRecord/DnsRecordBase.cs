@@ -17,6 +17,7 @@
 #endregion
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -381,6 +382,33 @@ public abstract class DnsRecordBase : DnsMessageEntryBase, IComparable<DnsRecord
 		EncodeRecordHeader(messageData, ref currentPosition, domainNames, useCanonical);
 		EncodeRecordBody(messageData, ref currentPosition, domainNames, useCanonical);
 	}
+
+	internal void EncodeSpan(byte[] buffer, int messageOffset, int messageLength, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical, ref IList<byte>? lazyBoxedMessageData)
+	{
+		var span = buffer.AsSpan(messageOffset, messageLength);
+		DnsMessageBase.EncodeDomainNameSpan(span, ref currentPosition, Name, domainNames, useCanonical);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition, 2), (ushort) RecordType);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 2, 2), (ushort) RecordClass);
+		BinaryPrimitives.WriteInt32BigEndian(span.Slice(currentPosition + 4, 4), TimeToLive);
+		currentPosition += 8;
+
+		int lengthPos = currentPosition;
+		int dataStart = currentPosition + 2;
+		int dataPos = dataStart;
+
+		if (!TryEncodeRecordDataSpan(span, ref dataPos, domainNames, useCanonical))
+		{
+			lazyBoxedMessageData ??= new ArraySegment<byte>(buffer, messageOffset, messageLength);
+			dataPos = dataStart;
+			EncodeRecordData(lazyBoxedMessageData, ref dataPos, domainNames, useCanonical);
+		}
+
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(lengthPos, 2), (ushort) (dataPos - dataStart));
+		currentPosition = dataPos;
+	}
+
+	protected internal virtual bool TryEncodeRecordDataSpan(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		=> false;
 
 	internal void EncodeRecordHeader(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 	{

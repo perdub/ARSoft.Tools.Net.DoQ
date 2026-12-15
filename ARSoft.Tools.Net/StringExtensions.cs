@@ -125,6 +125,9 @@ namespace ARSoft.Tools.Net
 		{
 			_ = s ?? throw new ArgumentNullException(nameof(s));
 
+			if (!s.Contains('\\'))
+				return s;
+
 			var sb = new StringBuilder();
 
 			for (int i = 0; i < s.Length; i++)

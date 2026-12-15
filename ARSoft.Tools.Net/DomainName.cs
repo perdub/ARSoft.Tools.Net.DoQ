@@ -242,12 +242,80 @@ namespace ARSoft.Tools.Net
 				return false;
 			}
 
-			if (s == ".")
+			if (s.Length == 1 && s[0] == '.')
 			{
 				name = Root;
 				return true;
 			}
 
+			ReadOnlySpan<char> span = s.AsSpan();
+			int limit = span[span.Length - 1] == '.' ? span.Length - 1 : span.Length;
+			int labelCount = 1;
+			int currentLabelLen = 0;
+			bool fastAscii = true;
+
+			for (int i = 0; i < limit; i++)
+			{
+				char c = span[i];
+				if (c > 127 || c == '\\' || c == '"')
+				{
+					fastAscii = false;
+					break;
+				}
+
+				if (c == '.')
+				{
+					if (currentLabelLen == 0 || currentLabelLen > 63)
+					{
+						name = null;
+						return false;
+					}
+
+					labelCount++;
+					currentLabelLen = 0;
+				}
+				else
+				{
+					currentLabelLen++;
+				}
+			}
+
+			if (fastAscii)
+			{
+				if (currentLabelLen == 0 || currentLabelLen > 63 || limit + 1 > 255)
+				{
+					name = null;
+					return false;
+				}
+
+				if (labelCount == 1)
+				{
+					name = new DomainName(new[] { limit == s.Length ? s : s.Substring(0, limit) });
+					return true;
+				}
+
+				var fastLabels = new string[labelCount];
+				int start = 0;
+				int idx = 0;
+				for (int i = 0; i < limit; i++)
+				{
+					if (span[i] == '.')
+					{
+						fastLabels[idx++] = s.Substring(start, i - start);
+						start = i + 1;
+					}
+				}
+				fastLabels[idx] = s.Substring(start, limit - start);
+
+				name = new DomainName(fastLabels);
+				return true;
+			}
+
+			return TryParseSlow(s, out name);
+		}
+
+		private static bool TryParseSlow(string s, out DomainName? name)
+		{
 			List<string> labels = new List<string>();
 
 			int lastOffset = 0;

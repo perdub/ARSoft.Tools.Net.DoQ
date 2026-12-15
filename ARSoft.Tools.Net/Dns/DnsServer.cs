@@ -98,19 +98,42 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			_serverCancellationTokenSource.Cancel();
 
-			Task.WaitAll(_transportTasks);
-
 			foreach (var transport in _transports)
 			{
 				transport.Close();
 			}
+
+			try
+			{
+				Task.WaitAll(_transportTasks);
+			}
+			catch (AggregateException)
+			{
+				// ignored
+			}
 		}
 
-		private async void ConnectionLoopAsync(IServerTransport transport, CancellationToken token)
+		private async Task ConnectionLoopAsync(IServerTransport transport, CancellationToken token)
 		{
 			while (!token.IsCancellationRequested)
 			{
-				var connection = await transport.AcceptConnectionAsync(token);
+				IServerConnection? connection;
+				try
+				{
+					connection = await transport.AcceptConnectionAsync(token);
+				}
+				catch (OperationCanceledException) when (token.IsCancellationRequested)
+				{
+					break;
+				}
+				catch (ObjectDisposedException) when (token.IsCancellationRequested)
+				{
+					break;
+				}
+				catch
+				{
+					continue;
+				}
 
 				if (connection == null)
 					continue;
@@ -123,7 +146,7 @@ namespace ARSoft.Tools.Net.Dns
 
 		private class RefCountDispose
 		{
-			private int _count = 0;
+			private int _count = 1;
 			private readonly IDisposable _disposable;
 
 			public RefCountDispose(IDisposable disposable)
@@ -145,7 +168,7 @@ namespace ARSoft.Tools.Net.Dns
 
 		private async void ProcessConnectionAsync(IServerConnection connection, CancellationToken token)
 		{
-			var refCount = new RefCountDispose(connection);
+			RefCountDispose? refCount = null;
 
 			try
 			{
@@ -157,7 +180,6 @@ namespace ARSoft.Tools.Net.Dns
 
 					if (clientConnectedEventArgs.RefuseConnect)
 					{
-						connection.TryDispose();
 						return;
 					}
 				}
@@ -170,22 +192,28 @@ namespace ARSoft.Tools.Net.Dns
 
 				if (!initialized)
 				{
-					connection.TryDispose();
 					return;
 				}
 
 				while (connection.CanRead)
 				{
-					refCount.Increment();
 					var queryPackage = vtConn != null
 						? await vtConn.ReceiveValueTaskAsync(token)
 						: await connection.ReceiveAsync(token);
 
 					if (queryPackage == null)
 					{
-						refCount.Decrement();
 						break;
 					}
+
+					if (!connection.CanRead && refCount == null)
+					{
+						await ProcessRawPackageAsync(connection, queryPackage, null, token);
+						break;
+					}
+
+					refCount ??= new RefCountDispose(connection);
+					refCount.Increment();
 
 #pragma warning disable CS4014
 					Task.Run(() => ProcessRawPackageAsync(connection, queryPackage, refCount, token));
@@ -195,11 +223,17 @@ namespace ARSoft.Tools.Net.Dns
 			catch (Exception ex)
 			{
 				OnExceptionThrownAsync(ex);
-				refCount.Decrement();
+			}
+			finally
+			{
+				if (refCount != null)
+					refCount.Decrement();
+				else
+					connection.TryDispose();
 			}
 		}
 
-		private async Task ProcessRawPackageAsync(IServerConnection connection, DnsReceivedRawPackage queryPackage, RefCountDispose refCount, CancellationToken token)
+		private async Task ProcessRawPackageAsync(IServerConnection connection, DnsReceivedRawPackage queryPackage, RefCountDispose? refCount, CancellationToken token)
 		{
 			var vtConn = connection as IValueTaskServerConnection;
 
@@ -422,7 +456,7 @@ namespace ARSoft.Tools.Net.Dns
 			finally
 			{
 				queryPackage.ReturnPooledBuffer();
-				refCount.Decrement();
+				refCount?.Decrement();
 			}
 		}
 

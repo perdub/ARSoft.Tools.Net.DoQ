@@ -86,5 +86,12 @@ namespace ARSoft.Tools.Net.Dns
 			DnsMessageBase.EncodeUShort(messageData, ref currentPosition, Preference);
 			DnsMessageBase.EncodeDomainName(messageData, ref currentPosition, ExchangeDomainName, domainNames, useCanonical);
 		}
+
+		protected internal override bool TryEncodeRecordDataSpan(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		{
+			DnsMessageBase.EncodeUShortSpan(messageData, ref currentPosition, Preference);
+			DnsMessageBase.EncodeDomainNameSpan(messageData, ref currentPosition, ExchangeDomainName, domainNames, useCanonical);
+			return true;
+		}
 	}
 }

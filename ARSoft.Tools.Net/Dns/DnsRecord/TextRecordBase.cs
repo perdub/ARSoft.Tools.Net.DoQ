@@ -71,7 +71,28 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected internal override int MaximumRecordDataLength
 		{
-			get { return TextParts.Sum(p => p.Length + (p.Length / 255) + (p.Length % 255 == 0 ? 0 : 1)); }
+			get
+			{
+				int total = 0;
+				if (TextParts is IList<string> partsList)
+				{
+					for (int i = 0; i < partsList.Count; i++)
+					{
+						int len = partsList[i].Length;
+						total += len + (len / 255) + (len % 255 == 0 ? 0 : 1);
+					}
+				}
+				else
+				{
+					foreach (var p in TextParts)
+					{
+						int len = p.Length;
+						total += len + (len / 255) + (len % 255 == 0 ? 0 : 1);
+					}
+				}
+
+				return total;
+			}
 		}
 
 		internal override string RecordDataToString()
@@ -81,10 +102,40 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected internal override void EncodeRecordData(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
 		{
-			foreach (var part in TextParts)
+			if (TextParts is IList<string> partsList)
 			{
-				DnsMessageBase.EncodeTextBlock(messageData, ref currentPosition, part);
+				for (int i = 0; i < partsList.Count; i++)
+				{
+					DnsMessageBase.EncodeTextBlock(messageData, ref currentPosition, partsList[i]);
+				}
 			}
+			else
+			{
+				foreach (var part in TextParts)
+				{
+					DnsMessageBase.EncodeTextBlock(messageData, ref currentPosition, part);
+				}
+			}
+		}
+
+		protected internal override bool TryEncodeRecordDataSpan(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		{
+			if (TextParts is IList<string> partsList)
+			{
+				for (int i = 0; i < partsList.Count; i++)
+				{
+					DnsMessageBase.EncodeTextBlockSpan(messageData, ref currentPosition, partsList[i]);
+				}
+			}
+			else
+			{
+				foreach (var part in TextParts)
+				{
+					DnsMessageBase.EncodeTextBlockSpan(messageData, ref currentPosition, part);
+				}
+			}
+
+			return true;
 		}
 	}
 }

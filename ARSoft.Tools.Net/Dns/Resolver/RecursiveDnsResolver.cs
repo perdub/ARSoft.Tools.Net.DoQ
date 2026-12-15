@@ -127,11 +127,15 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			for (; state.QueryCount <= MaximumReferalCount; state.QueryCount++)
 			{
-				DnsMessage? msg = await new DnsClient(GetBestNameservers(recordType == RecordType.Ds ? name.GetParentName() : name), _transports, false, QueryTimeout)
+				DnsMessage? msg;
+				using (var client = new DnsClient(GetBestNameservers(recordType == RecordType.Ds ? name.GetParentName() : name), _transports, false, QueryTimeout)
 				{
 					IsResponseValidationEnabled = IsResponseValidationEnabled,
 					Is0x20ValidationEnabled = Is0x20ValidationEnabled
-				}.ResolveAsync(name, recordType, recordClass, _recursiveQueryOptions, token);
+				})
+				{
+					msg = await client.ResolveAsync(name, recordType, recordClass, _recursiveQueryOptions, token);
+				}
 
 				if ((msg != null) && ((msg.ReturnCode == ReturnCode.NoError) || (msg.ReturnCode == ReturnCode.NxDomain)))
 				{

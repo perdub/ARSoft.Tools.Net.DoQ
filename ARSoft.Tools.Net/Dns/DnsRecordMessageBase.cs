@@ -17,6 +17,7 @@
 #endregion
 
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -123,6 +124,39 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 		{
 			AdditionalRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
+	}
+
+	internal override bool TryEncodeSectionsSpan(byte[] buffer, int messageOffset, int messageLength, ref int currentPosition, Dictionary<DomainName, ushort> domainNames)
+	{
+		var span = buffer.AsSpan(messageOffset, messageLength);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition, 2), (ushort) Questions.Count);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 2, 2), (ushort) AnswerRecords.Count);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 4, 2), (ushort) AuthorityRecords.Count);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 6, 2), (ushort) AdditionalRecords.Count);
+		currentPosition += 8;
+
+		for (int i = 0; i < Questions.Count; i++)
+		{
+			Questions[i].Encode(span, ref currentPosition, domainNames);
+		}
+
+		IList<byte>? lazyBoxed = null;
+		for (int i = 0; i < AnswerRecords.Count; i++)
+		{
+			AnswerRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+		}
+
+		for (int i = 0; i < AuthorityRecords.Count; i++)
+		{
+			AuthorityRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+		}
+
+		for (int i = 0; i < AdditionalRecords.Count; i++)
+		{
+			AdditionalRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+		}
+
+		return true;
 	}
 
 	internal override bool ValidateResponse(DnsMessageBase responseBase)

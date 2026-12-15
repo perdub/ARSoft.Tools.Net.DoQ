@@ -27,7 +27,7 @@ namespace ARSoft.Tools.Net.Dns
 {
 	internal class NameserverCache
 	{
-		private class CacheValue
+		private readonly struct CacheValue : IEquatable<CacheValue>
 		{
 			public DateTime ExpireDateUtc { get; }
 			public IPAddress Address { get; }
@@ -43,14 +43,14 @@ namespace ARSoft.Tools.Net.Dns
 				return Address.GetHashCode();
 			}
 
+			public bool Equals(CacheValue other)
+			{
+				return Address.Equals(other.Address);
+			}
+
 			public override bool Equals(object? obj)
 			{
-				CacheValue? second = obj as CacheValue;
-
-				if (second == null)
-					return false;
-
-				return Address.Equals(second.Address);
+				return obj is CacheValue other && Equals(other);
 			}
 		}
 
@@ -80,11 +80,11 @@ namespace ARSoft.Tools.Net.Dns
 			HashSet<CacheValue>? cacheValues;
 			if (_cache.TryGetValue(zoneName, out cacheValues))
 			{
-				addresses = new List<IPAddress>();
 				bool needsCleanup = false;
 
 				lock (cacheValues)
 				{
+					addresses = new List<IPAddress>(cacheValues.Count);
 					foreach (CacheValue cacheValue in cacheValues)
 					{
 						if (cacheValue.ExpireDateUtc < utcNow)

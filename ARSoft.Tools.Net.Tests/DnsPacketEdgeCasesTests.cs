@@ -637,5 +637,114 @@ public class DnsPacketEdgeCasesTests
 		Assert.False(IPAddress.Parse("1.1.1.1").IsMulticast());
 		Assert.True(IPAddress.Parse("ff02::fb").IsMulticast());
 		Assert.False(IPAddress.Parse("2001:db8::1").IsMulticast());
+
+		// NameserverCache struct CacheValue deduplication
+		var nsCache = new NameserverCache();
+		var zone = DomainName.Parse("zone.example");
+		nsCache.Add(zone, IPAddress.Parse("192.0.2.10"), 60);
+		nsCache.Add(zone, IPAddress.Parse("192.0.2.10"), 60);
+		nsCache.Add(zone, IPAddress.Parse("192.0.2.11"), 60);
+		Assert.True(nsCache.TryGetAddresses(zone, out var nsList));
+		Assert.Equal(2, nsList!.Count);
+	}
+
+	[Fact]
+	public void DomainName_TryParse_FastAndSlowPaths_MatchEdgeCases()
+	{
+		Assert.False(DomainName.TryParse("", out _));
+		Assert.False(DomainName.TryParse(null!, out _));
+		Assert.True(DomainName.TryParse(".", out var root));
+		Assert.Same(DomainName.Root, root);
+
+		Assert.True(DomainName.TryParse("example.com.", out var trailingDot));
+		Assert.Equal(2, trailingDot!.LabelCount);
+		Assert.Equal("example", trailingDot.Labels[0]);
+		Assert.Equal("com", trailingDot.Labels[1]);
+
+		Assert.True(DomainName.TryParse("single", out var single));
+		Assert.Single(single!.Labels);
+		Assert.Equal("single", single.Labels[0]);
+
+		Assert.False(DomainName.TryParse(".leading.com", out _));
+		Assert.False(DomainName.TryParse("double..dot.com", out _));
+		Assert.False(DomainName.TryParse("trailing.double..", out _));
+		Assert.False(DomainName.TryParse(new string('a', 64) + ".com", out _));
+		Assert.True(DomainName.TryParse(new string('a', 63) + ".com", out _));
+
+		// Max wire length 255 (effectiveLen = 254 -> 254 + 1 = 255 valid; 255 + 1 = 256 invalid)
+		string label63 = new('a', 63);
+		string label61 = new('b', 61);
+		string maxValid = $"{label63}.{label63}.{label63}.{label61}"; // 63+1+63+1+63+1+61 = 253 => 254 wire (+1 root = 255)
+		Assert.True(DomainName.TryParse(maxValid, out _));
+		string tooLong = $"{label63}.{label63}.{label63}.{label63}"; // 255 => 256 > 255
+		Assert.False(DomainName.TryParse(tooLong, out _));
+
+		// Slow path: escapes, quotes, IDN
+		Assert.True(DomainName.TryParse(@"foo\.bar.example.com", out var escaped));
+		Assert.Equal(3, escaped!.LabelCount);
+		Assert.Equal("foo.bar", escaped.Labels[0]);
+
+		Assert.True(DomainName.TryParse("пример.рф", out var idn));
+		Assert.StartsWith("xn--", idn!.Labels[0], StringComparison.Ordinal);
+	}
+
+	[Fact]
+	public async Task UdpServerTransport_AcceptsEdnsQueryLargerThan512Bytes()
+	{
+		int port;
+		using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+		{
+			probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+			port = ((IPEndPoint) probe.LocalEndPoint!).Port;
+		}
+
+		using var serverTransport = new UdpServerTransport(new IPEndPoint(IPAddress.Loopback, port));
+		using var server = new DnsServer(serverTransport);
+		server.QueryReceived += (_, e) =>
+		{
+			var query = (DnsMessage) e.Query;
+			var resp = query.CreateResponseInstance();
+			resp.ReturnCode = ReturnCode.NoError;
+			resp.AnswerRecords.Add(new ARecord(query.Questions[0].Name, 60, IPAddress.Parse("127.0.0.4")));
+			e.Response = resp;
+			return Task.CompletedTask;
+		};
+		server.Start();
+
+		try
+		{
+			var bigQuery = new DnsMessage { TransactionID = 0x4242, IsQuery = true, IsEDnsEnabled = true };
+			bigQuery.Questions.Add(new DnsQuestion(DomainName.Parse("big-udp.example.test"), RecordType.A, RecordClass.INet));
+			bigQuery.EDnsOptions!.UdpPayloadSize = 4096;
+			bigQuery.AdditionalRecords.Add(new TxtRecord(DomainName.Parse("pad.example.test"), 0, new[] { new string('p', 220), new string('q', 220), new string('r', 220) }));
+
+			var pkg = bigQuery.Encode();
+			byte[] wire;
+			try
+			{
+				wire = pkg.ToArraySegment(false).ToArray();
+			}
+			finally
+			{
+				pkg.ReturnPooledBuffer();
+			}
+			Assert.True(wire.Length > 650);
+
+			using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+			udp.ReceiveTimeout = 5000;
+			var ep = new IPEndPoint(IPAddress.Loopback, port);
+			await udp.SendToAsync(wire, SocketFlags.None, ep);
+
+			var recvBuf = new byte[4096];
+			var res = await udp.ReceiveFromAsync(recvBuf, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, 0));
+			var parsed = DnsMessage.Parse(new ArraySegment<byte>(recvBuf, 0, res.ReceivedBytes));
+			Assert.Equal((ushort) 0x4242, parsed.TransactionID);
+			Assert.Equal(ReturnCode.NoError, parsed.ReturnCode);
+			Assert.Equal(IPAddress.Parse("127.0.0.4"), Assert.Single(parsed.AnswerRecords.OfType<ARecord>()).Address);
+		}
+		finally
+		{
+			server.Stop();
+		}
 	}
 }

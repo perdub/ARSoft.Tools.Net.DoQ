@@ -98,6 +98,9 @@ public class UdpServerTransport : IServerTransport
 		_socket.Close();
 	}
 
+	private const int ReceiveBufferSize = 4096;
+	private const int MaxReceivePayloadSize = ReceiveBufferSize - DnsRawPackage.LENGTH_HEADER_LENGTH;
+
 	/// <summary>
 	///   Waits for a new connection and return the connection
 	/// </summary>
@@ -105,11 +108,11 @@ public class UdpServerTransport : IServerTransport
 	/// <returns>A new connection to a client or null, if no connection could not be established</returns>
 	public async Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
 	{
-		var buffer = ArrayPool<byte>.Shared.Rent(DefaultAllowedResponseSize + DnsRawPackage.LENGTH_HEADER_LENGTH);
+		var buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferSize);
 		try
 		{
 			var udpMessage = await _socket.ReceiveMessageFromAsync(
-				new ArraySegment<byte>(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, DefaultAllowedResponseSize),
+				new ArraySegment<byte>(buffer, DnsRawPackage.LENGTH_HEADER_LENGTH, MaxReceivePayloadSize),
 				SocketFlags.None,
 				_endpoint.AddressFamily == AddressFamily.InterNetwork ? _anyIPv4 : _anyIPv6, token);
 

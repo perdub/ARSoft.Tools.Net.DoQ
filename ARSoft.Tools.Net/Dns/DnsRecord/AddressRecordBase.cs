@@ -87,5 +87,16 @@ namespace ARSoft.Tools.Net.Dns
 				DnsMessageBase.EncodeByteArray(messageData, ref currentPosition, Address.GetAddressBytes());
 			}
 		}
+
+		protected internal override bool TryEncodeRecordDataSpan(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames, bool useCanonical)
+		{
+			if (Address.TryWriteBytes(messageData.Slice(currentPosition), out int bytesWritten))
+			{
+				currentPosition += bytesWritten;
+				return true;
+			}
+
+			return false;
+		}
 	}
 }

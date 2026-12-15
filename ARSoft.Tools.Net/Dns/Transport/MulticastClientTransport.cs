@@ -179,13 +179,16 @@ namespace ARSoft.Tools.Net.Dns
 				}
 			}
 
+			private const int MaxMulticastReceiveBufferSize = 4096;
+			private const int MaxMulticastReceivePayloadSize = MaxMulticastReceiveBufferSize - DnsRawPackage.LENGTH_HEADER_LENGTH;
+
 			private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token)
 			{
-				var buffer = ArrayPool<byte>.Shared.Rent(ushort.MaxValue + DnsRawPackage.LENGTH_HEADER_LENGTH);
+				var buffer = ArrayPool<byte>.Shared.Rent(MaxMulticastReceiveBufferSize);
 
 				try
 				{
-					var receiveRes = await _socket.ReceiveFromAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, ushort.MaxValue), SocketFlags.None, _receiveEndpoint, token).WithTimeout(_queryTimeout, token);
+					var receiveRes = await _socket.ReceiveFromAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, MaxMulticastReceivePayloadSize), SocketFlags.None, _receiveEndpoint, token).WithTimeout(_queryTimeout, token);
 
 					if (receiveRes.ReceivedBytes == 0)
 					{
