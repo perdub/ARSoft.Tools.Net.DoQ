@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -14,7 +14,7 @@
     <ProjectReference Include="..\ARSoft.Tools.Net\ARSoft.Tools.Net.csproj" />
   </ItemGroup>
 
-  <Target Name="BuildAndStageBaseline" AfterTargets="Build">
+  <Target Name="BuildAndStageBaseline" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
     <MSBuild Projects="..\ARSoft.Tools.Net.Benchmarks.Baseline\ARSoft.Tools.Net.Benchmarks.Baseline.csproj"
              Targets="Build"
              Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)"

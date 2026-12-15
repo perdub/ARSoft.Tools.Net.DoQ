@@ -6,6 +6,12 @@ using System.Text.Json;
 using ARSoft.Tools.Net.Dns;
 using ARSoft.Tools.Net.Dns.DynamicUpdate;
 using Xunit;
+using CNameRecord = ARSoft.Tools.Net.Dns.CNameRecord;
+using MxRecord = ARSoft.Tools.Net.Dns.MxRecord;
+using NsRecord = ARSoft.Tools.Net.Dns.NsRecord;
+using PtrRecord = ARSoft.Tools.Net.Dns.PtrRecord;
+using SrvRecord = ARSoft.Tools.Net.Dns.SrvRecord;
+using TxtRecord = ARSoft.Tools.Net.Dns.TxtRecord;
 
 namespace ARSoft.Tools.Net.Tests;
 

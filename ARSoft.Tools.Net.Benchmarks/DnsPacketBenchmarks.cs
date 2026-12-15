@@ -5,6 +5,9 @@ using ARSoft.Tools.Net.Dns;
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Order;
+using MxRecord = ARSoft.Tools.Net.Dns.MxRecord;
+using NsRecord = ARSoft.Tools.Net.Dns.NsRecord;
+using TxtRecord = ARSoft.Tools.Net.Dns.TxtRecord;
 
 namespace ARSoft.Tools.Net.Benchmarks;
 

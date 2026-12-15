@@ -7,6 +7,7 @@ using System.Net.Security;
 using System.Runtime.Versioning;
 using ARSoft.Tools.Net.Dns;
 using Xunit;
+using TxtRecord = ARSoft.Tools.Net.Dns.TxtRecord;
 
 namespace ARSoft.Tools.Net.Tests;
 

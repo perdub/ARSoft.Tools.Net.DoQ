@@ -3,6 +3,9 @@ using System.Net.Sockets;
 using System.Reflection;
 using ARSoft.Tools.Net;
 using ARSoft.Tools.Net.Dns;
+using MxRecord = ARSoft.Tools.Net.Dns.MxRecord;
+using NsRecord = ARSoft.Tools.Net.Dns.NsRecord;
+using TxtRecord = ARSoft.Tools.Net.Dns.TxtRecord;
 
 namespace ARSoft.Tools.Net.Benchmarks.Baseline;
 

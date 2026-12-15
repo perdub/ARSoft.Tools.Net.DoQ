@@ -545,7 +545,7 @@ namespace ARSoft.Tools.Net.Dns
 						var s = ro[i];
 						if (s.AddressFamily == AddressFamily.InterNetworkV6)
 						{
-							if (IsIPv6Enabled)
+							if (CanUseIPv6Endpoint(s))
 								endpointInfos.Insert(v6InsertIndex++, new DnsClientEndpointInfo(false, s, IPAddress.IPv6Any));
 						}
 						else
@@ -560,7 +560,7 @@ namespace ARSoft.Tools.Net.Dns
 					{
 						if (s.AddressFamily == AddressFamily.InterNetworkV6)
 						{
-							if (IsIPv6Enabled)
+							if (CanUseIPv6Endpoint(s))
 								endpointInfos.Insert(v6InsertIndex++, new DnsClientEndpointInfo(false, s, IPAddress.IPv6Any));
 						}
 						else
@@ -600,16 +600,63 @@ namespace ARSoft.Tools.Net.Dns
 					}).ToList();
 		}
 
-		private static bool IsIPv6Enabled { get; } = IsAnyIPv6Configured();
-
 		private static readonly IPAddress _ipvMappedNetworkAddress = IPAddress.Parse("0:0:0:0:0:FFFF::");
+		private static readonly bool _isIPv6Enabled;
+		private static readonly bool _isIPv6LoopbackEnabled;
 
-		private static bool IsAnyIPv6Configured()
+		static DnsClientBase()
 		{
-			return NetworkInterface.GetAllNetworkInterfaces()
-				.Where(n => (n.OperationalStatus == OperationalStatus.Up) && (n.NetworkInterfaceType != NetworkInterfaceType.Loopback))
-				.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => a.Address))
-				.Any(a => !IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetworkV6) && !a.IsIPv6LinkLocal && !a.IsIPv6Teredo && !a.GetNetworkAddress(96).Equals(_ipvMappedNetworkAddress));
+			DetectIPv6Capabilities(out _isIPv6Enabled, out _isIPv6LoopbackEnabled);
+		}
+
+		private static bool IsIPv6Enabled => _isIPv6Enabled;
+
+		private static bool CanUseIPv6Endpoint(IPAddress address)
+			=> _isIPv6Enabled || (IPAddress.IsLoopback(address) && _isIPv6LoopbackEnabled);
+
+		private static void DetectIPv6Capabilities(out bool hasGlobalIPv6, out bool hasLoopbackIPv6)
+		{
+			hasGlobalIPv6 = false;
+			hasLoopbackIPv6 = false;
+
+			if (!Socket.OSSupportsIPv6)
+				return;
+
+			foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+			{
+				if (nic.OperationalStatus == OperationalStatus.Down)
+					continue;
+
+				if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+				{
+					if (!hasLoopbackIPv6)
+					{
+						foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+						{
+							if (ua.Address.Equals(IPAddress.IPv6Loopback))
+							{
+								hasLoopbackIPv6 = true;
+								break;
+							}
+						}
+					}
+
+					continue;
+				}
+
+				if (hasGlobalIPv6 || nic.OperationalStatus != OperationalStatus.Up)
+					continue;
+
+				foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+				{
+					var a = ua.Address;
+					if (!IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetworkV6) && !a.IsIPv6LinkLocal && !a.IsIPv6Teredo && !a.GetNetworkAddress(96).Equals(_ipvMappedNetworkAddress))
+					{
+						hasGlobalIPv6 = true;
+						break;
+					}
+				}
+			}
 		}
 
 		void IDisposable.Dispose()

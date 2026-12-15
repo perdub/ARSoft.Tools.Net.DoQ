@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using ARSoft.Tools.Net.Dns;
 using Xunit;
+using TxtRecord = ARSoft.Tools.Net.Dns.TxtRecord;
 
 namespace ARSoft.Tools.Net.Tests;
 

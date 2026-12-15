@@ -91,7 +91,8 @@ internal static class BaselineBridge
 			if (File.Exists(candidate))
 				return candidate;
 
-			string projCandidate = Path.Combine(dir.FullName, "ARSoft.Tools.Net.Benchmarks.Baseline", "bin", "Release", "net9.0", "ARSoft.Tools.Net.Benchmarks.Baseline.dll");
+			string tfmName = $"net{Environment.Version.Major}.0";
+			string projCandidate = Path.Combine(dir.FullName, "ARSoft.Tools.Net.Benchmarks.Baseline", "bin", "Release", tfmName, "ARSoft.Tools.Net.Benchmarks.Baseline.dll");
 			if (File.Exists(projCandidate))
 				return projCandidate;
 
