@@ -76,12 +76,10 @@ jobs:
           sudo apt-get install -y libmsquic
         fi
 
-    - name: Setup .NET SDKs
+    - name: Setup .NET SDK
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: |
-          10.0.x
-          11.0.x
+        dotnet-version: '11.0.x'
 
     - name: Restore benchmark dependencies
       run: |
@@ -91,28 +89,20 @@ jobs:
     - name: Build Benchmarks
       run: dotnet build ARSoft.Tools.Net.Benchmarks/ARSoft.Tools.Net.Benchmarks.csproj -c Release --no-restore
 
-    - name: Run Benchmarks (.NET 10)
-      run: |
-        dotnet run -c Release --project ARSoft.Tools.Net.Benchmarks/ARSoft.Tools.Net.Benchmarks.csproj --framework net10.0 --no-build -- --job short --filter "*" --artifacts ./benchmark-results/net10.0
-
     - name: Run Benchmarks (.NET 11)
       run: |
-        dotnet run -c Release --project ARSoft.Tools.Net.Benchmarks/ARSoft.Tools.Net.Benchmarks.csproj --framework net11.0 --no-build -- --job short --filter "*" --artifacts ./benchmark-results/net11.0
+        dotnet run -c Release --project ARSoft.Tools.Net.Benchmarks/ARSoft.Tools.Net.Benchmarks.csproj --no-build -- --job short --filter "*" --artifacts ./benchmark-results
 
     - name: Publish Benchmark Summary
       if: always()
       run: |
-        echo "## BenchmarkDotNet Results (Default 3.6.1 vs Optimized fork2)" >> "$GITHUB_STEP_SUMMARY"
-        for tfm in net10.0 net11.0; do
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Runtime: $tfm" >> "$GITHUB_STEP_SUMMARY"
-          for f in "benchmark-results/$tfm"/results/*-report-github.md; do
-            if [ -f "$f" ]; then
-              echo "" >> "$GITHUB_STEP_SUMMARY"
-              echo "#### $(basename "$f")" >> "$GITHUB_STEP_SUMMARY"
-              cat "$f" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+        echo "## BenchmarkDotNet Results (.NET 11 — Default 3.6.1 vs Optimized fork2)" >> "$GITHUB_STEP_SUMMARY"
+        for f in benchmark-results/results/*-report-github.md; do
+          if [ -f "$f" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### $(basename "$f")" >> "$GITHUB_STEP_SUMMARY"
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          fi
         done
 
     - name: Upload benchmark artifacts

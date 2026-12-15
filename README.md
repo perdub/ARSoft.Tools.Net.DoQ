@@ -1,7 +1,14 @@
 # Important notice!
-This library is fork of [ARSoft.Tools.Net](https://github.com/alexreinert/ARSoft.Tools.Net). I added only Dns-over-Quic support for client and server. I am not sure is this realization correct at all, and I use LLM to build it. I am not reccomended to use this in any important project. If you have any question about library, check original repo.    
-I used System.Net.Quic which uses msquic and on linux you need implictly install it. Also I change `TargetFramework` fron .Net 6 up to .Net 9. But it looks that .Net 7 should be enough to use library.
-Prefix also changed because it`s reserved.
+This library is a fork of [ARSoft.Tools.Net](https://github.com/alexreinert/ARSoft.Tools.Net) (`perdub.ARSoft.Tools.Net.DoQ` NuGet package ID is used because the original prefix is reserved).
+
+Besides **DNS-over-QUIC (DoQ, RFC 9250)** client and server transport support (`QuicClientTransport` / `QuicServerTransport`), this fork includes **performance and low-allocation optimizations** across hot paths (while keeping compatibility with the upstream public API), along with a test suite and `BenchmarkDotNet` benchmarks against upstream `ARSoft.Tools.Net` 3.6.1:
+* `ArrayPool<byte>` buffer pooling for outbound/inbound DNS wire packets and UDP/Multicast/DoQ transports (avoiding per-query/LOH allocations).
+* `Span<byte>` / `BinaryPrimitives` / `IPAddress.TryWriteBytes` fast paths for DNS header, question, and common record serialization & parsing without `ArraySegment<byte>` boxing, plus a `[ThreadStatic]` domain compression dictionary and reused header section lists.
+* Zero-LINQ / zero-`StringBuilder` ASCII fast path in `DomainName.TryParse`, stack-allocated `[InlineArray(8)]` label decoding, and faster ordinal comparisons.
+* `IValueTaskClientTransport` / `IValueTaskServerConnection` async hot paths, `HasSingleTarget` event dispatch in `DnsServer`, direct inline handling for single-shot connections, and `struct` / non-LINQ hot paths in `DnsCache`, `NameserverCache`, and resolvers.
+* `System.Net.Quic` is used for DoQ (on Linux you need `libmsquic` installed). The NuGet package multi-targets `.NET 9`, `.NET 10`, and `.NET 11` (`net9.0;net10.0;net11.0`).
+
+Note: LLM assistance was used during development and optimization — verify suitability before using in critical production workloads. For general library documentation, also see the upstream repository.
 
 # Project Description
 This project contains a complete managed .Net SPF validation, SenderID validation and a dns client and dns server implementation written in C#.
