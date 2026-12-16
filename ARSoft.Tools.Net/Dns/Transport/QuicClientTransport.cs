@@ -596,6 +596,18 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 			catch (OperationCanceledException)
 			{
+				if (_stream != null &&
+				    _stream.WritesClosed.IsFaulted &&
+				    _stream.WritesClosed.Exception?.InnerException is QuicException wqe &&
+				    wqe.QuicError == QuicError.StreamAborted)
+				{
+					_streamAborted = true;
+					_protocolError = true;
+					await _transport.AbortPooledConnectionAsync(_pooled, DoQErrorCode.ProtocolError).ConfigureAwait(false);
+					MarkFaulty();
+					return false;
+				}
+
 				AbortCurrentStream(QuicAbortDirection.Both, DoQErrorCode.RequestCancelled);
 				MarkFaulty();
 				return false;

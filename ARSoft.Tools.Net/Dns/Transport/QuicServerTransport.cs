@@ -11,6 +11,7 @@ using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using CommunityToolkit.HighPerformance.Buffers;
 
 namespace ARSoft.Tools.Net.Dns;
 
@@ -382,32 +383,26 @@ public class QuicServerTransport : IServerTransport
 		}
 
 		// Incremental read avoids pre-allocating 64KB before payload bytes arrive (Slowloris mitigation)
-		using var ms = new MemoryStream(Math.Min(expectedLength, 4096) + 2);
-		ms.Write(lengthBuf, 0, 2);
+		using var writer = new ArrayPoolBufferWriter<byte>(Math.Min(expectedLength, 4096) + 2);
+		lengthBuf.AsSpan(0, 2).CopyTo(writer.GetSpan(2));
+		writer.Advance(2);
 
-		var chunk = ArrayPool<byte>.Shared.Rent(Math.Min(expectedLength, 4096));
-		try
+		int remaining = expectedLength;
+		while (remaining > 0)
 		{
-			int remaining = expectedLength;
-			while (remaining > 0)
-			{
-				int toRead = Math.Min(remaining, chunk.Length);
-				int read = await ReadOnceNoAbortAsync(stream, chunk.AsMemory(0, toRead), token).ConfigureAwait(false);
-				if (read == 0)
-					return null;
+			int chunkSize = Math.Min(remaining, 4096);
+			Memory<byte> mem = writer.GetMemory(chunkSize);
+			int read = await ReadOnceNoAbortAsync(stream, mem.Slice(0, chunkSize), token).ConfigureAwait(false);
+			if (read == 0)
+				return null;
 
-				ms.Write(chunk, 0, read);
-				remaining -= read;
-			}
+			writer.Advance(read);
+			remaining -= read;
+		}
 
-			byte[] resultBuf = ArrayPool<byte>.Shared.Rent(expectedLength + 2);
-			ms.GetBuffer().AsSpan(0, expectedLength + 2).CopyTo(resultBuf);
-			return resultBuf;
-		}
-		finally
-		{
-			ArrayPool<byte>.Shared.Return(chunk);
-		}
+		byte[] resultBuf = ArrayPool<byte>.Shared.Rent(expectedLength + 2);
+		writer.WrittenSpan.CopyTo(resultBuf);
+		return resultBuf;
 	}
 
 	private static ValueTask<int> ReadOnceNoAbortAsync(Stream stream, Memory<byte> buffer, CancellationToken token)

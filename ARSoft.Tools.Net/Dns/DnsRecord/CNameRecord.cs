@@ -37,6 +37,12 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public DomainName CanonicalName { get; private set; }
 
+		internal CNameRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			CanonicalName = DnsMessageBase.ParseDomainName(resultData, ref currentPosition);
+		}
+
 		internal CNameRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

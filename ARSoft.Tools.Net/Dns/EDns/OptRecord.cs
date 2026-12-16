@@ -109,6 +109,12 @@ namespace ARSoft.Tools.Net.Dns
 			Options = options.ToList();
 		}
 
+		internal OptRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			Options = new List<EDnsOptionBase>();
+		}
+
 		internal OptRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

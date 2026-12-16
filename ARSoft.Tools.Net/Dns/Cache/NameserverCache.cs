@@ -17,11 +17,9 @@
 #endregion
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
-using System.Text;
+using BitFaster.Caching.Lfu;
 
 namespace ARSoft.Tools.Net.Dns
 {
@@ -54,22 +52,24 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
-		private readonly ConcurrentDictionary<DomainName, HashSet<CacheValue>> _cache = new ConcurrentDictionary<DomainName, HashSet<CacheValue>>();
+		private readonly ConcurrentLfu<DomainName, HashSet<CacheValue>> _cache;
+
+		public NameserverCache()
+			: this(16384)
+		{
+		}
+
+		public NameserverCache(int capacity)
+		{
+			_cache = new ConcurrentLfu<DomainName, HashSet<CacheValue>>(capacity);
+		}
 
 		public void Add(DomainName zoneName, IPAddress address, int timeToLive)
 		{
-			HashSet<CacheValue>? addresses;
-
-			if (_cache.TryGetValue(zoneName, out addresses))
+			var addresses = _cache.GetOrAdd(zoneName, static _ => new HashSet<CacheValue>());
+			lock (addresses)
 			{
-				lock (addresses)
-				{
-					addresses.Add(new CacheValue(timeToLive, address));
-				}
-			}
-			else
-			{
-				_cache.TryAdd(zoneName, new HashSet<CacheValue>() { new CacheValue(timeToLive, address) });
+				addresses.Add(new CacheValue(timeToLive, address));
 			}
 		}
 
@@ -77,8 +77,7 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			DateTime utcNow = DateTime.UtcNow;
 
-			HashSet<CacheValue>? cacheValues;
-			if (_cache.TryGetValue(zoneName, out cacheValues))
+			if (_cache.TryGet(zoneName, out HashSet<CacheValue>? cacheValues))
 			{
 				bool needsCleanup = false;
 
@@ -101,9 +100,7 @@ namespace ARSoft.Tools.Net.Dns
 					{
 						cacheValues.RemoveWhere(x => x.ExpireDateUtc < utcNow);
 						if (cacheValues.Count == 0)
-#pragma warning disable 0728
-							_cache.TryRemove(zoneName, out cacheValues);
-#pragma warning restore 0728
+							_cache.TryRemove(zoneName);
 					}
 				}
 
@@ -123,11 +120,9 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				lock (kvp.Value)
 				{
-					HashSet<CacheValue>? tmp;
-
 					kvp.Value.RemoveWhere(x => x.ExpireDateUtc < utcNow);
 					if (kvp.Value.Count == 0)
-						_cache.TryRemove(kvp.Key, out tmp);
+						_cache.TryRemove(kvp.Key);
 				}
 			}
 		}

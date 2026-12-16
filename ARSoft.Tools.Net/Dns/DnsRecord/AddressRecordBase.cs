@@ -34,6 +34,16 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public IPAddress Address { get; private set; }
 
+		protected AddressRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			int expectedLength = MaximumRecordDataLength;
+			if (length != expectedLength)
+				throw new FormatException($"Invalid address record length: {length}");
+
+			Address = new IPAddress(resultData.Slice(currentPosition, expectedLength));
+		}
+
 		protected AddressRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

@@ -37,6 +37,12 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public DomainName PointerDomainName { get; private set; }
 
+		internal PtrRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			PointerDomainName = DnsMessageBase.ParseDomainName(resultData, ref currentPosition);
+		}
+
 		internal PtrRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

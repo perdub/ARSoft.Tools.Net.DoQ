@@ -17,10 +17,8 @@
 #endregion
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using BitFaster.Caching.Lfu;
 
 namespace ARSoft.Tools.Net.Dns
 {
@@ -68,7 +66,7 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
-		private class CacheValue
+		private sealed class CacheValue
 		{
 			public DateTime ExpireDateUtc { get; }
 			public DnsCacheRecordList<DnsRecordBase> Records { get; }
@@ -80,7 +78,17 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
-		private readonly ConcurrentDictionary<CacheKey, CacheValue> _cache = new ConcurrentDictionary<CacheKey, CacheValue>();
+		private readonly ConcurrentLfu<CacheKey, CacheValue> _cache;
+
+		public DnsCache()
+			: this(65536)
+		{
+		}
+
+		public DnsCache(int capacity)
+		{
+			_cache = new ConcurrentLfu<CacheKey, CacheValue>(capacity);
+		}
 
 		public void Add<TRecord>(DomainName name, RecordType recordType, RecordClass recordClass, IEnumerable<TRecord> records, DnsSecValidationResult validationResult, int timeToLive)
 			where TRecord : DnsRecordBase
@@ -95,7 +103,7 @@ namespace ARSoft.Tools.Net.Dns
 		public void Add(DomainName name, RecordType recordType, RecordClass recordClass, DnsCacheRecordList<DnsRecordBase> records, int timeToLive)
 		{
 			CacheKey key = new CacheKey(name, recordType, recordClass);
-			_cache.TryAdd(key, new CacheValue(records, timeToLive));
+			_cache.AddOrUpdate(key, new CacheValue(records, timeToLive));
 		}
 
 		public bool TryGetRecords<TRecord>(DomainName name, RecordType recordType, RecordClass recordClass, out List<TRecord>? records)
@@ -125,11 +133,11 @@ namespace ARSoft.Tools.Net.Dns
 			CacheKey key = new CacheKey(name, recordType, recordClass);
 			DateTime utcNow = DateTime.UtcNow;
 
-			if (_cache.TryGetValue(key, out CacheValue? cacheValue))
+			if (_cache.TryGet(key, out CacheValue? cacheValue))
 			{
 				if (cacheValue.ExpireDateUtc < utcNow)
 				{
-					_cache.TryRemove(key, out _);
+					_cache.TryRemove(key);
 					records = null;
 					validationResult = default;
 					return false;
@@ -167,9 +175,8 @@ namespace ARSoft.Tools.Net.Dns
 
 			foreach (var kvp in _cache)
 			{
-				CacheValue? tmp;
 				if (kvp.Value.ExpireDateUtc < utcNow)
-					_cache.TryRemove(kvp.Key, out tmp);
+					_cache.TryRemove(kvp.Key);
 			}
 		}
 	}

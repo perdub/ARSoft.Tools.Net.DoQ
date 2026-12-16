@@ -27,6 +27,32 @@ namespace ARSoft.Tools.Net.Dns
 	/// </summary>
 	public abstract class TextRecordBase : DnsRecordBase, ITextRecord
 	{
+		protected TextRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			if (length == 0)
+			{
+				TextParts = Array.Empty<string>();
+				return;
+			}
+
+			int endPosition = currentPosition + length;
+			int firstPartLen = resultData[currentPosition];
+			if (currentPosition + 1 + firstPartLen == endPosition)
+			{
+				TextParts = new[] { DnsMessageBase.ParseText(resultData, ref currentPosition) };
+				return;
+			}
+
+			List<string> textParts = new List<string>();
+			while (currentPosition < endPosition)
+			{
+				textParts.Add(DnsMessageBase.ParseText(resultData, ref currentPosition));
+			}
+
+			TextParts = textParts;
+		}
+
 		protected TextRecordBase(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

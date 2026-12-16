@@ -42,6 +42,13 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public DomainName ExchangeDomainName { get; private set; }
 
+		internal MxRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive)
+		{
+			Preference = DnsMessageBase.ParseUShort(resultData, ref currentPosition);
+			ExchangeDomainName = DnsMessageBase.ParseDomainName(resultData, ref currentPosition);
+		}
+
 		internal MxRecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive)
 		{

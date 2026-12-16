@@ -59,6 +59,42 @@ public abstract class DnsRecordBase : DnsMessageEntryBase, IComparable<DnsRecord
 	#endregion
 
 	#region Parsing
+	internal static DnsRecordBase ParseRecordFromMessage(ReadOnlySpan<byte> resultData, ref int currentPosition, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+	{
+		int startPosition = currentPosition;
+		DomainName name = DnsMessageBase.ParseDomainName(resultData, ref currentPosition);
+		RecordType recordType = (RecordType) DnsMessageBase.ParseUShort(resultData, ref currentPosition);
+
+		RecordClass recordClass = (RecordClass) DnsMessageBase.ParseUShort(resultData, ref currentPosition);
+		int timeToLive = DnsMessageBase.ParseInt(resultData, ref currentPosition);
+		ushort recordDataLength = DnsMessageBase.ParseUShort(resultData, ref currentPosition);
+		int recordDataPosition = currentPosition;
+		currentPosition += recordDataLength;
+
+		switch (recordType)
+		{
+			case RecordType.A:
+				return new ARecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Ns:
+				return new NsRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.CName:
+				return new CNameRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Ptr:
+				return new PtrRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Mx:
+				return new MxRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Txt:
+				return new TxtRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Aaaa:
+				return new AaaaRecord(name, recordType, recordClass, timeToLive, resultData, recordDataPosition, recordDataLength);
+			case RecordType.Opt when recordDataLength == 0:
+				return new OptRecord(name, recordType, recordClass, timeToLive);
+			default:
+				lazyDataList ??= segment!.Value;
+				return ParseRecordFromBinary(startPosition, name, recordType, recordClass, timeToLive, lazyDataList, recordDataPosition, recordDataLength);
+		}
+	}
+
 	internal static DnsRecordBase ParseRecordFromMessage(IList<byte> resultData, ref int currentPosition)
 	{
 		int startPosition = currentPosition;

@@ -249,63 +249,53 @@ namespace ARSoft.Tools.Net
 			}
 
 			ReadOnlySpan<char> span = s.AsSpan();
-			int limit = span[span.Length - 1] == '.' ? span.Length - 1 : span.Length;
-			int labelCount = 1;
-			int currentLabelLen = 0;
-			bool fastAscii = true;
-
-			for (int i = 0; i < limit; i++)
+			if (!span.ContainsAny('\\', '"') && Ascii.IsValid(span))
 			{
-				char c = span[i];
-				if (c > 127 || c == '\\' || c == '"')
-				{
-					fastAscii = false;
-					break;
-				}
+				if (span[^1] == '.')
+					span = span[..^1];
 
-				if (c == '.')
-				{
-					if (currentLabelLen == 0 || currentLabelLen > 63)
-					{
-						name = null;
-						return false;
-					}
-
-					labelCount++;
-					currentLabelLen = 0;
-				}
-				else
-				{
-					currentLabelLen++;
-				}
-			}
-
-			if (fastAscii)
-			{
-				if (currentLabelLen == 0 || currentLabelLen > 63 || limit + 1 > 255)
+				if (span.IsEmpty || span.Length > 254)
 				{
 					name = null;
 					return false;
 				}
 
+				int labelCount = span.Count('.') + 1;
 				if (labelCount == 1)
 				{
-					name = new DomainName(new[] { limit == s.Length ? s : s.Substring(0, limit) });
+					if (span.Length > 63)
+					{
+						name = null;
+						return false;
+					}
+
+					name = new DomainName(new[] { span.Length == s.Length ? s : s.Substring(0, span.Length) });
 					return true;
 				}
 
-				var fastLabels = new string[labelCount];
-				int start = 0;
+				string[] fastLabels = new string[labelCount];
+				int offset = 0;
 				int idx = 0;
-				for (int i = 0; i < limit; i++)
+				int len = span.Length;
+
+				while (true)
 				{
-					if (span[i] == '.')
+					int dot = span.Slice(offset).IndexOf('.');
+					int labelLen = dot < 0 ? len - offset : dot;
+
+					if (labelLen is 0 or > 63)
 					{
-						fastLabels[idx++] = s.Substring(start, i - start);
-						start = i + 1;
+						name = null;
+						return false;
 					}
+
+					fastLabels[idx++] = s.Substring(offset, labelLen);
+
+					if (dot < 0)
+						break;
+
+					offset += labelLen + 1;
 				}
-				fastLabels[idx] = s.Substring(start, limit - start);
 
 				name = new DomainName(fastLabels);
 				return true;

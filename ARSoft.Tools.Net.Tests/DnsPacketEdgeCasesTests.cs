@@ -639,7 +639,7 @@ public class DnsPacketEdgeCasesTests
 		Assert.True(IPAddress.Parse("ff02::fb").IsMulticast());
 		Assert.False(IPAddress.Parse("2001:db8::1").IsMulticast());
 
-		// NameserverCache struct CacheValue deduplication
+		// NameserverCache struct CacheValue deduplication & expiration
 		var nsCache = new NameserverCache();
 		var zone = DomainName.Parse("zone.example");
 		nsCache.Add(zone, IPAddress.Parse("192.0.2.10"), 60);
@@ -647,6 +647,30 @@ public class DnsPacketEdgeCasesTests
 		nsCache.Add(zone, IPAddress.Parse("192.0.2.11"), 60);
 		Assert.True(nsCache.TryGetAddresses(zone, out var nsList));
 		Assert.Equal(2, nsList!.Count);
+
+		var expiredZone = DomainName.Parse("expired-ns.example");
+		nsCache.Add(expiredZone, IPAddress.Parse("192.0.2.12"), -1);
+		nsCache.RemoveExpiredItems();
+		Assert.False(nsCache.TryGetAddresses(expiredZone, out _));
+
+		// Bounded DnsCache (ConcurrentLfu) expiration & capacity
+		var boundedCache = new DnsCache(capacity: 4);
+		var expName = DomainName.Parse("expired.example");
+		boundedCache.Add(expName, RecordType.A, RecordClass.INet, new List<DnsRecordBase>
+		{
+			new ARecord(expName, 1, IPAddress.Parse("192.0.2.2"))
+		}, DnsSecValidationResult.Unsigned, -1);
+		boundedCache.RemoveExpiredItems();
+		Assert.False(boundedCache.TryGetRecords<ARecord>(expName, RecordType.A, RecordClass.INet, out List<ARecord>? _));
+
+		for (int i = 0; i < 16; i++)
+		{
+			var itemName = DomainName.Parse($"item-{i}.bounded.example");
+			boundedCache.Add(itemName, RecordType.A, RecordClass.INet, new List<DnsRecordBase>
+			{
+				new ARecord(itemName, 60, IPAddress.Parse("192.0.2.3"))
+			}, DnsSecValidationResult.Unsigned, 60);
+		}
 	}
 
 	[Fact]
@@ -687,6 +711,27 @@ public class DnsPacketEdgeCasesTests
 
 		Assert.True(DomainName.TryParse("пример.рф", out var idn));
 		Assert.StartsWith("xn--", idn!.Labels[0], StringComparison.Ordinal);
+
+		// Fast ASCII path & ParseDomainName preserve exact casing (required for 0x20 validation)
+		var lower = DomainName.Parse("labelpool-case.example");
+		var mixed = DomainName.Parse("LaBeLpOoL-cAsE.ExAmPlE");
+		Assert.Equal("labelpool-case", lower.Labels[0]);
+		Assert.Equal("LaBeLpOoL-cAsE", mixed.Labels[0]);
+		Assert.Equal("ExAmPlE", mixed.Labels[1]);
+
+		var wireMsg = new DnsMessage { IsQuery = true };
+		wireMsg.Questions.Add(new DnsQuestion(mixed, RecordType.A, RecordClass.INet));
+		var wirePkg = wireMsg.Encode();
+		try
+		{
+			var reparsed = DnsMessage.Parse(wirePkg.ToArraySegment(false));
+			Assert.Equal("LaBeLpOoL-cAsE", reparsed.Questions[0].Name.Labels[0]);
+			Assert.Equal("ExAmPlE", reparsed.Questions[0].Name.Labels[1]);
+		}
+		finally
+		{
+			wirePkg.ReturnPooledBuffer();
+		}
 	}
 
 	[Fact]

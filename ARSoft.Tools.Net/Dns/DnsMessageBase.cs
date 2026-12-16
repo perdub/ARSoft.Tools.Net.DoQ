@@ -463,24 +463,25 @@ namespace ARSoft.Tools.Net.Dns
 
 			if (answerRecordCount > 0)
 			{
-				dataList ??= segment!.Value;
-				ParseAnswerSection(dataList, ref currentPosition, answerRecordCount);
+				ParseAnswerSectionSpan(span, ref currentPosition, answerRecordCount, ref dataList, segment);
 			}
 
 			if (authorityRecordCount > 0)
 			{
-				dataList ??= segment!.Value;
-				ParseAuthoritySection(dataList, ref currentPosition, authorityRecordCount);
+				ParseAuthoritySectionSpan(span, ref currentPosition, authorityRecordCount, ref dataList, segment);
 			}
 
 			if (additionalRecordCount > 0)
 			{
-				dataList ??= segment!.Value;
 				if (AdditionalRecords.Count > 0)
 					AdditionalRecords.Clear();
 				AdditionalRecords.EnsureCapacity(additionalRecordCount);
-				ParseRecordSectionInto(AdditionalRecords, dataList, ref currentPosition, additionalRecordCount);
-				ValidateTrailingTSig(dataList, tsigKeySelector, originalMac);
+				ParseRecordSectionIntoSpan(AdditionalRecords, span, ref currentPosition, additionalRecordCount, ref dataList, segment);
+				if (AdditionalRecords.Count > 0 && AdditionalRecords[^1].RecordType == RecordType.TSig)
+				{
+					dataList ??= segment!.Value;
+					ValidateTrailingTSig(dataList, tsigKeySelector, originalMac);
+				}
 			}
 			else if (AdditionalRecords.Count > 0)
 			{
@@ -605,7 +606,27 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected abstract void ParseAnswerSection(IList<byte> data, ref int currentPosition, int recordCount);
 
+		internal virtual void ParseAnswerSectionSpan(ReadOnlySpan<byte> data, ref int currentPosition, int recordCount, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+		{
+			lazyDataList ??= segment!.Value;
+			ParseAnswerSection(lazyDataList, ref currentPosition, recordCount);
+		}
+
 		protected abstract void ParseAuthoritySection(IList<byte> data, ref int currentPosition, int recordCount);
+
+		internal virtual void ParseAuthoritySectionSpan(ReadOnlySpan<byte> data, ref int currentPosition, int recordCount, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+		{
+			lazyDataList ??= segment!.Value;
+			ParseAuthoritySection(lazyDataList, ref currentPosition, recordCount);
+		}
+
+		internal static void ParseRecordSectionIntoSpan(List<DnsRecordBase> target, ReadOnlySpan<byte> resultData, ref int currentPosition, int recordCount, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+		{
+			for (var i = 0; i < recordCount; i++)
+			{
+				target.Add(DnsRecordBase.ParseRecordFromMessage(resultData, ref currentPosition, ref lazyDataList, segment));
+			}
+		}
 
 		protected static void ParseRecordSectionInto(List<DnsRecordBase> target, IList<byte> resultData, ref int currentPosition, int recordCount)
 		{
@@ -623,6 +644,22 @@ namespace ARSoft.Tools.Net.Dns
 		}
 
 		#region Helper methods for parsing records
+		internal static string ParseText(ReadOnlySpan<byte> resultData, ref int currentPosition)
+		{
+			int length = resultData[currentPosition++];
+			return ParseText(resultData, ref currentPosition, length);
+		}
+
+		internal static string ParseText(ReadOnlySpan<byte> resultData, ref int currentPosition, int length)
+		{
+			if (length == 0)
+				return String.Empty;
+
+			var str = Encoding.ASCII.GetString(resultData.Slice(currentPosition, length));
+			currentPosition += length;
+			return str;
+		}
+
 		internal static string ParseText(IList<byte> resultData, ref int currentPosition)
 		{
 			int length = resultData[currentPosition++];
@@ -702,6 +739,13 @@ namespace ARSoft.Tools.Net.Dns
 				return (ushort) ((resultData[currentPosition++] << 8) | resultData[currentPosition++]);
 
 			return (ushort) (resultData[currentPosition++] | (resultData[currentPosition++] << 8));
+		}
+
+		internal static int ParseInt(ReadOnlySpan<byte> resultData, ref int currentPosition)
+		{
+			int res = BinaryPrimitives.ReadInt32BigEndian(resultData.Slice(currentPosition, 4));
+			currentPosition += 4;
+			return res;
 		}
 
 		internal static int ParseInt(IList<byte> resultData, ref int currentPosition)
@@ -842,7 +886,11 @@ namespace ARSoft.Tools.Net.Dns
 					} while (length > 0);
 
 					sb.Append(suffix);
-					AddLabel(sb.ToString(), ref inlineLabels, ref labelCount, ref overflowLabels);
+					string binaryLabel = sb.ToString();
+					if (overflowLabels == null && labelCount < 8)
+						inlineLabels[labelCount++] = binaryLabel;
+					else
+						AddLabelOverflow(binaryLabel, ref inlineLabels, ref labelCount, ref overflowLabels);
 				}
 				else if (currentByte >= 64)
 				{
@@ -858,30 +906,27 @@ namespace ARSoft.Tools.Net.Dns
 						? String.Empty
 						: Encoding.ASCII.GetString(resultData.Slice(currentPosition, currentByte));
 					currentPosition += currentByte;
-					AddLabel(label, ref inlineLabels, ref labelCount, ref overflowLabels);
+					if (overflowLabels == null && labelCount < 8)
+						inlineLabels[labelCount++] = label;
+					else
+						AddLabelOverflow(label, ref inlineLabels, ref labelCount, ref overflowLabels);
 				}
 			}
 
 			throw new FormatException("Domain name could not be parsed. Invalid message?");
 		}
 
-		private static void AddLabel(string label, ref LabelBuffer8 inlineLabels, ref int labelCount, ref List<string>? overflowLabels)
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		private static void AddLabelOverflow(string label, ref LabelBuffer8 inlineLabels, ref int labelCount, ref List<string>? overflowLabels)
 		{
-			if (overflowLabels != null)
-			{
-				overflowLabels.Add(label);
-			}
-			else if (labelCount < 8)
-			{
-				inlineLabels[labelCount++] = label;
-			}
-			else
+			if (overflowLabels == null)
 			{
 				overflowLabels = new List<string>(16);
 				for (int i = 0; i < 8; i++)
 					overflowLabels.Add(inlineLabels[i]);
-				overflowLabels.Add(label);
 			}
+
+			overflowLabels.Add(label);
 		}
 
 		private static DomainName ParseDomainName(IList<byte> resultData, int currentPosition, out int uncompressedLabelBytes)

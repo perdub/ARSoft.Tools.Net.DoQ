@@ -73,6 +73,17 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 		}
 	}
 
+	internal override void ParseAnswerSectionSpan(ReadOnlySpan<byte> data, ref int currentPosition, int recordCount, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+	{
+		if (recordCount > 0)
+		{
+			if (AnswerRecords.Count > 0)
+				AnswerRecords.Clear();
+			AnswerRecords.EnsureCapacity(recordCount);
+			ParseRecordSectionIntoSpan(AnswerRecords, data, ref currentPosition, recordCount, ref lazyDataList, segment);
+		}
+	}
+
 	protected override void ParseAuthoritySection(IList<byte> data, ref int currentPosition, int recordCount)
 	{
 		if (recordCount > 0)
@@ -81,6 +92,17 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 				AuthorityRecords.Clear();
 			AuthorityRecords.EnsureCapacity(recordCount);
 			ParseRecordSectionInto(AuthorityRecords, data, ref currentPosition, recordCount);
+		}
+	}
+
+	internal override void ParseAuthoritySectionSpan(ReadOnlySpan<byte> data, ref int currentPosition, int recordCount, ref IList<byte>? lazyDataList, ArraySegment<byte>? segment)
+	{
+		if (recordCount > 0)
+		{
+			if (AuthorityRecords.Count > 0)
+				AuthorityRecords.Clear();
+			AuthorityRecords.EnsureCapacity(recordCount);
+			ParseRecordSectionIntoSpan(AuthorityRecords, data, ref currentPosition, recordCount, ref lazyDataList, segment);
 		}
 	}
 

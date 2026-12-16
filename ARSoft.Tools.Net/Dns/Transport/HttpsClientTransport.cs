@@ -21,6 +21,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using CommunityToolkit.HighPerformance.Buffers;
 
 namespace ARSoft.Tools.Net.Dns;
 
@@ -132,15 +133,21 @@ public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 				}
 				else
 				{
-					using var ms = new MemoryStream();
-					ms.WriteByte(0);
-					ms.WriteByte(0);
+					using var writer = new ArrayPoolBufferWriter<byte>(512);
+					using var stream = await response.Content.ReadAsStreamAsync(token);
+					while (true)
+					{
+						Memory<byte> mem = writer.GetMemory(512);
+						int read = await stream.ReadAsync(mem, token);
+						if (read == 0)
+							break;
 
-					await response.Content.CopyToAsync(ms, token);
+						writer.Advance(read);
+					}
 
-					payloadLen = (int) ms.Length - DnsRawPackage.LENGTH_HEADER_LENGTH;
+					payloadLen = writer.WrittenCount;
 					buffer = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + payloadLen);
-					ms.GetBuffer().AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, payloadLen).CopyTo(buffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH));
+					writer.WrittenSpan.CopyTo(buffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH));
 				}
 
 				BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLen);

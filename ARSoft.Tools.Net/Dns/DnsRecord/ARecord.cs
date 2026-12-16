@@ -33,6 +33,9 @@ namespace ARSoft.Tools.Net.Dns
 	/// </summary>
 	public class ARecord : AddressRecordBase
 	{
+		internal ARecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, ReadOnlySpan<byte> resultData, int currentPosition, int length)
+			: base(name, recordType, recordClass, timeToLive, resultData, currentPosition, length) { }
+
 		internal ARecord(DomainName name, RecordType recordType, RecordClass recordClass, int timeToLive, IList<byte> resultData, int currentPosition, int length)
 			: base(name, recordType, recordClass, timeToLive, resultData, currentPosition, length) { }
 
