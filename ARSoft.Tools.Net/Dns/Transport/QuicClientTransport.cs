@@ -119,8 +119,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		int effectiveTimeout = queryTimeout > 0 ? queryTimeout : 5000;
 		Volatile.Write(ref _lastQueryTimeoutMs, effectiveTimeout);
 
-		var remoteEndPoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
-		var key = new PoolKey(remoteEndPoint, endpointInfo.LocalAddress);
+		var key = new PoolKey(endpointInfo.DestinationAddress, endpointInfo.LocalAddress);
 
 		for (int attempt = 0; attempt < 3 && !_disposed; attempt++)
 		{
@@ -155,7 +154,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 					return null;
 				}
 
-				return new QuicClientConnection(this, pooled, conn, effectiveTimeout, remoteEndPoint);
+				return new QuicClientConnection(this, pooled, conn, effectiveTimeout);
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested)
 			{
@@ -179,8 +178,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		if (_disposed || endpointInfo.IsMulticast)
 			return default;
 
-		var remoteEndPoint = new IPEndPoint(endpointInfo.DestinationAddress, _port);
-		var key = new PoolKey(remoteEndPoint, endpointInfo.LocalAddress);
+		var key = new PoolKey(endpointInfo.DestinationAddress, endpointInfo.LocalAddress);
 
 		if (!_connectionPool.TryGetValue(key, out var pooled))
 			return default;
@@ -204,13 +202,13 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 
 			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
-			return new ValueTask<IClientConnection?>(new QuicClientConnection(this, pooled, conn, timeoutMs, remoteEndPoint));
+			return new ValueTask<IClientConnection?>(new QuicClientConnection(this, pooled, conn, timeoutMs));
 		}
 
-		return AwaitPooledConnectionAsync(key, pooled, remoteEndPoint, token);
+		return AwaitPooledConnectionAsync(key, pooled, token);
 	}
 
-	private async ValueTask<IClientConnection?> AwaitPooledConnectionAsync(PoolKey key, PooledQuicConnection pooled, IPEndPoint remoteEndPoint, CancellationToken token)
+	private async ValueTask<IClientConnection?> AwaitPooledConnectionAsync(PoolKey key, PooledQuicConnection pooled, CancellationToken token)
 	{
 		try
 		{
@@ -224,7 +222,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 
 			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
-			return new QuicClientConnection(this, pooled, conn, timeoutMs, remoteEndPoint);
+			return new QuicClientConnection(this, pooled, conn, timeoutMs);
 		}
 		catch
 		{
@@ -277,7 +275,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 					MaxInboundUnidirectionalStreams = 0,
 					IdleTimeout = IdleTimeout > TimeSpan.Zero ? IdleTimeout : Timeout.InfiniteTimeSpan,
 					ClientAuthenticationOptions = _sslOptions,
-					RemoteEndPoint = key.RemoteEndPoint
+					RemoteEndPoint = new IPEndPoint(key.RemoteAddress, _port)
 				};
 
 				if (!key.LocalAddress.Equals(IPAddress.Any) && !key.LocalAddress.Equals(IPAddress.IPv6Any))
@@ -419,7 +417,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		GC.SuppressFinalize(this);
 	}
 
-	internal readonly record struct PoolKey(IPEndPoint RemoteEndPoint, IPAddress LocalAddress);
+	internal readonly record struct PoolKey(IPAddress RemoteAddress, IPAddress LocalAddress);
 
 	internal sealed class PooledQuicConnection
 	{
@@ -433,6 +431,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		public PoolKey Key { get; }
 		public Task<QuicConnection?> ConnectTask { get; private set; } = null!;
 		public IPEndPoint? LocalEndPoint { get; private set; }
+		public IPEndPoint? RemoteEndPoint { get; private set; }
 		public bool IsProtocolOrFatalFailure { get; set; }
 
 		public bool IsInvalidated => Volatile.Read(ref _invalidated) != 0;
@@ -459,6 +458,14 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			catch
 			{
 				LocalEndPoint = new IPEndPoint(IPAddress.Any, 0);
+			}
+			try
+			{
+				RemoteEndPoint = (IPEndPoint) connection.RemoteEndPoint;
+			}
+			catch
+			{
+				RemoteEndPoint = new IPEndPoint(Key.RemoteAddress, 0);
 			}
 			TouchActivity();
 		}
@@ -511,6 +518,12 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		private readonly int _queryTimeout;
 		private readonly IPEndPoint _remoteEndpoint;
 		private readonly IPEndPoint _localEndpoint;
+		private readonly byte[] _lenScratch = new byte[2];
+
+		private CancellationTokenSource? _requestCts;
+		private CancellationToken _requestExternalToken;
+		private int _peerSentStopSending;
+		private bool _writesClosedHooked;
 
 		private QuicStream? _stream;
 		private ushort _originalTxId;
@@ -529,15 +542,29 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			QuicClientTransport transport,
 			PooledQuicConnection pooled,
 			QuicConnection connection,
-			int queryTimeout,
-			IPEndPoint remoteEndpoint)
+			int queryTimeout)
 		{
 			_transport = transport;
 			_pooled = pooled;
 			_connection = connection;
 			_queryTimeout = queryTimeout > 0 ? queryTimeout : 5000;
-			_remoteEndpoint = remoteEndpoint;
+			_remoteEndpoint = pooled.RemoteEndPoint ?? new IPEndPoint(pooled.Key.RemoteAddress, transport._port);
 			_localEndpoint = pooled.LocalEndPoint ?? new IPEndPoint(IPAddress.Any, 0);
+		}
+
+		private CancellationToken GetOrCreateRequestToken(CancellationToken externalToken)
+		{
+			if (_requestCts == null || !externalToken.Equals(_requestExternalToken))
+			{
+				_requestCts?.Dispose();
+				_requestCts = externalToken.CanBeCanceled
+					? CancellationTokenSource.CreateLinkedTokenSource(externalToken, _transport._disposeCts.Token)
+					: CancellationTokenSource.CreateLinkedTokenSource(_transport._disposeCts.Token);
+				_requestExternalToken = externalToken;
+			}
+
+			_requestCts.CancelAfter(_queryTimeout);
+			return _requestCts.Token;
 		}
 
 		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
@@ -558,17 +585,15 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 				return false;
 			}
 
-			CancellationTokenSource? timeoutCts = null;
 			try
 			{
-				timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token, _transport._disposeCts.Token);
-				timeoutCts.CancelAfter(_queryTimeout);
+				var requestToken = GetOrCreateRequestToken(token);
 
-				_stream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, timeoutCts.Token).ConfigureAwait(false);
+				_stream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, requestToken).ConfigureAwait(false);
 				_pooled.IncrementStreams();
 				_streamRegistered = true;
 
-				await _stream.WriteAsync(wirePacket.AsMemory(0, framedLength), completeWrites: true, timeoutCts.Token).ConfigureAwait(false);
+				await _stream.WriteAsync(wirePacket.AsMemory(0, framedLength), completeWrites: true, requestToken).ConfigureAwait(false);
 				if (_stream.WritesClosed.IsFaulted &&
 				    _stream.WritesClosed.Exception?.InnerException is QuicException wqe &&
 				    wqe.QuicError == QuicError.StreamAborted)
@@ -620,7 +645,6 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			finally
 			{
 				ArrayPool<byte>.Shared.Return(wirePacket);
-				timeoutCts?.Dispose();
 			}
 		}
 
@@ -632,33 +656,28 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			if (_stream == null || Volatile.Read(ref _disposed) != 0)
 				return null;
 
-			CancellationTokenSource? timeoutCts = null;
-			CancellationTokenSource? readOrStopCts = null;
-			int peerSentStopSending = 0;
 			bool receivedCompleteResponse = false;
-			byte[] scratchBuf = ArrayPool<byte>.Shared.Rent(2);
 			byte[]? fullBuf = null;
 			bool handedOffBuffer = false;
 
 			try
 			{
-				timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token, _transport._disposeCts.Token);
-				timeoutCts.CancelAfter(_queryTimeout);
-
-				readOrStopCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
-				var stopCtsRef = readOrStopCts;
-				_ = _stream.WritesClosed.ContinueWith(t =>
+				var readToken = GetOrCreateRequestToken(token);
+				if (!_writesClosedHooked)
 				{
-					if (!_streamAborted && t.IsFaulted && t.Exception?.InnerException is QuicException wqe && wqe.QuicError == QuicError.StreamAborted)
+					_writesClosedHooked = true;
+					_ = _stream.WritesClosed.ContinueWith((t, state) =>
 					{
-						Interlocked.Exchange(ref peerSentStopSending, 1);
-						try { stopCtsRef.Cancel(); } catch { }
-					}
-				}, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+						var self = (QuicClientConnection) state!;
+						if (!self._streamAborted && t.IsFaulted && t.Exception?.InnerException is QuicException wqe && wqe.QuicError == QuicError.StreamAborted)
+						{
+							Interlocked.Exchange(ref self._peerSentStopSending, 1);
+							try { self._requestCts?.Cancel(); } catch { }
+						}
+					}, this, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+				}
 
-				var readToken = readOrStopCts.Token;
-
-				int lengthRead = await ReadAtMostOrExactNoAbortAsync(_stream, scratchBuf.AsMemory(0, 2), readToken).ConfigureAwait(false);
+				int lengthRead = await ReadAtMostOrExactNoAbortAsync(_stream, _lenScratch.AsMemory(0, 2), readToken).ConfigureAwait(false);
 				if (lengthRead < 2)
 				{
 					// RFC 9250 Section 4.3.3: premature STREAM FIN before response (or before all expected responses)
@@ -666,7 +685,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 					return null;
 				}
 
-				int length = BinaryPrimitives.ReadUInt16BigEndian(scratchBuf.AsSpan(0, 2));
+				int length = BinaryPrimitives.ReadUInt16BigEndian(_lenScratch.AsSpan(0, 2));
 				if (length < DoQMessageHelper.MinimumDnsMessageLength)
 				{
 					await FailProtocolErrorAsync().ConfigureAwait(false);
@@ -674,8 +693,8 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 				}
 
 				fullBuf = ArrayPool<byte>.Shared.Rent(length + 2);
-				fullBuf[0] = scratchBuf[0];
-				fullBuf[1] = scratchBuf[1];
+				fullBuf[0] = _lenScratch[0];
+				fullBuf[1] = _lenScratch[1];
 
 				int payloadRead = await ReadAtMostOrExactNoAbortAsync(_stream, fullBuf.AsMemory(2, length), readToken).ConfigureAwait(false);
 				if (payloadRead != length)
@@ -718,7 +737,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 				{
 					// RFC 9250 Section 4.2 & 4.3.3: verify server sent STREAM FIN and no extra responses/bytes
 					receivedCompleteResponse = true;
-					int extra = await ReadOnceNoAbortAsync(_stream, scratchBuf.AsMemory(0, 1), readToken).ConfigureAwait(false);
+					int extra = await ReadOnceNoAbortAsync(_stream, _lenScratch.AsMemory(0, 1), readToken).ConfigureAwait(false);
 					if (extra != 0)
 					{
 						await FailProtocolErrorAsync().ConfigureAwait(false);
@@ -755,7 +774,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 			catch (OperationCanceledException)
 			{
-				if (Volatile.Read(ref peerSentStopSending) != 0 ||
+				if (Volatile.Read(ref _peerSentStopSending) != 0 ||
 				    (receivedCompleteResponse && !token.IsCancellationRequested && !_transport._disposed))
 				{
 					// RFC 9250 Section 4.3.3: server sent STOP_SENDING or failed to send STREAM FIN -> Protocol Error
@@ -777,9 +796,6 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			{
 				if (!handedOffBuffer && fullBuf != null)
 					ArrayPool<byte>.Shared.Return(fullBuf);
-				ArrayPool<byte>.Shared.Return(scratchBuf);
-				readOrStopCts?.Dispose();
-				timeoutCts?.Dispose();
 			}
 		}
 
@@ -903,6 +919,9 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		{
 			if (Interlocked.Exchange(ref _disposed, 1) != 0)
 				return;
+
+			_requestCts?.Dispose();
+			_requestCts = null;
 
 			var stream = _stream;
 			if (stream != null)

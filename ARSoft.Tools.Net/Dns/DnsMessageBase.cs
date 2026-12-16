@@ -20,6 +20,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -44,6 +45,36 @@ namespace ARSoft.Tools.Net.Dns
 	{
 		[ThreadStatic]
 		private static Dictionary<DomainName, ushort>? _compressionDictionary;
+
+		[ThreadStatic]
+		private static ushort[]? _transactionIdBuffer;
+
+		[ThreadStatic]
+		private static int _transactionIdBufferIndex;
+
+		internal static ushort NextTransactionId()
+		{
+			var buffer = _transactionIdBuffer;
+			int index = _transactionIdBufferIndex;
+
+			while (true)
+			{
+				if (buffer == null || index >= buffer.Length)
+				{
+					buffer ??= new ushort[64];
+					_transactionIdBuffer = buffer;
+					RandomNumberGenerator.Fill(MemoryMarshal.AsBytes(buffer.AsSpan()));
+					index = 0;
+				}
+
+				ushort id = buffer[index++];
+				if (id != 0)
+				{
+					_transactionIdBufferIndex = index;
+					return id;
+				}
+			}
+		}
 
 		protected ushort Flags;
 
@@ -71,7 +102,7 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			if (initializeTransactionId)
 			{
-				TransactionID = (ushort) RandomNumberGenerator.GetInt32(1, 0xffff);
+				TransactionID = NextTransactionId();
 			}
 		}
 

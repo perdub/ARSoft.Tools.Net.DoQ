@@ -793,4 +793,298 @@ public class DnsPacketEdgeCasesTests
 			server.Stop();
 		}
 	}
+
+	[Fact]
+	public void IsUsableGlobalIPv6Address_ExcludesUlaLinkLocalLoopbackAndMapped()
+	{
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.IPv6Loopback));
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("fe80::1")));
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("fc00::1")));
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("fd12:3456:789a::1")));
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("::ffff:192.0.2.1")));
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("2001::1"))); // Teredo (2001::/32)
+		Assert.False(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("127.0.0.1")));
+
+		Assert.True(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("2001:4860:4860::8888")));
+		Assert.True(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("2606:4700:4700::1111")));
+		Assert.True(DnsClientBase.IsUsableGlobalIPv6Address(IPAddress.Parse("3fff::1")));
+	}
+
+	[Fact]
+	public void TransactionIdBatchGenerator_ReturnsNonZero_And_RawPackageAcceptsPresetId()
+	{
+		for (int i = 0; i < 200; i++)
+		{
+			Assert.NotEqual((ushort) 0, DnsMessageBase.NextTransactionId());
+		}
+
+		var q = new DnsQuestion(DomainName.Parse("preset.example"), RecordType.A, RecordClass.INet);
+		var msg = new DnsMessage { TransactionID = 0x1234, IsQuery = true };
+		msg.Questions.Add(q);
+		var pkg = msg.Encode();
+		try
+		{
+			var preset = new DnsMessageIdentification(0x1234, q);
+			pkg.SetMessageIdentification(preset);
+			Assert.Same(preset, pkg.MessageIdentification);
+		}
+		finally
+		{
+			pkg.ReturnPooledBuffer();
+		}
+	}
+
+	[Fact]
+	public async Task DnsClient_ValueTaskOverloads_And_TcpPooledConcurrentQueriesAndKeepAliveWork()
+	{
+		int udpPort;
+		using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+		{
+			probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+			udpPort = ((IPEndPoint) probe.LocalEndPoint!).Port;
+		}
+
+		using var udpServerTransport = new UdpServerTransport(new IPEndPoint(IPAddress.Loopback, udpPort));
+		using var udpServer = new DnsServer(udpServerTransport);
+		udpServer.QueryReceived += (_, e) =>
+		{
+			var q = (DnsMessage) e.Query;
+			var r = q.CreateResponseInstance();
+			r.ReturnCode = ReturnCode.NoError;
+			r.AnswerRecords.Add(new ARecord(q.Questions[0].Name, 30, IPAddress.Parse("127.0.0.55")));
+			e.Response = r;
+			return Task.CompletedTask;
+		};
+		udpServer.Start();
+
+		try
+		{
+			using var udpTransport = new UdpClientTransport(udpPort);
+			using var udpClient = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { udpTransport }, queryTimeout: 3000);
+			var vtRes = await udpClient.ResolveValueTaskAsync(DomainName.Parse("valuetask.example"), RecordType.A);
+			Assert.NotNull(vtRes);
+			Assert.Equal(IPAddress.Parse("127.0.0.55"), Assert.Single(vtRes!.AnswerRecords.OfType<ARecord>()).Address);
+
+			var custom = new DnsMessage { IsQuery = true };
+			custom.Questions.Add(new DnsQuestion(DomainName.Parse("custom-vt.example"), RecordType.A, RecordClass.INet));
+			var customRes = await udpClient.SendMessageValueTaskAsync(custom);
+			Assert.NotNull(customRes);
+			Assert.Equal(ReturnCode.NoError, customRes!.ReturnCode);
+		}
+		finally
+		{
+			udpServer.Stop();
+		}
+
+		int tcpPort;
+		using (var l = new TcpListener(IPAddress.Loopback, 0))
+		{
+			l.Start();
+			tcpPort = ((IPEndPoint) l.LocalEndpoint).Port;
+		}
+
+		int tcpAccepts = 0;
+		using var tcpServerTransport = new TcpServerTransport(new IPEndPoint(IPAddress.Loopback, tcpPort));
+		using var tcpServer = new DnsServer(tcpServerTransport);
+		tcpServer.ClientConnected += (_, _) =>
+		{
+			Interlocked.Increment(ref tcpAccepts);
+			return Task.CompletedTask;
+		};
+		tcpServer.QueryReceived += (_, e) =>
+		{
+			var q = (DnsMessage) e.Query;
+			var r = q.CreateResponseInstance();
+			r.ReturnCode = ReturnCode.NoError;
+			r.IsEDnsEnabled = true;
+			r.EDnsOptions!.Options.Add(new TcpKeepAliveOption(TimeSpan.FromMilliseconds(300)));
+			r.AnswerRecords.Add(new ARecord(q.Questions[0].Name, 60, IPAddress.Parse("127.0.0.56")));
+			e.Response = r;
+			return Task.CompletedTask;
+		};
+		tcpServer.Start();
+
+		try
+		{
+			using var tcpTransport = new TcpClientTransport(tcpPort);
+			Assert.Equal(TimeSpan.FromSeconds(10), tcpTransport.IdleTimeout);
+
+			using var tcpClient = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { tcpTransport }, queryTimeout: 3000);
+			var tasks = Enumerable.Range(0, 16)
+				.Select(i => tcpClient.ResolveValueTaskAsync(DomainName.Parse($"pipe-{i}.example"), RecordType.A).AsTask())
+				.ToArray();
+			var results = await Task.WhenAll(tasks);
+
+			Assert.All(results, r =>
+			{
+				Assert.NotNull(r);
+				Assert.Equal(IPAddress.Parse("127.0.0.56"), Assert.Single(r!.AnswerRecords.OfType<ARecord>()).Address);
+			});
+
+			// With positive EDNS keepalive (300ms), pooled connection must still be alive after 50ms (unlike old TimeSpan.Zero bug)
+			await Task.Delay(50);
+			var ep = new DnsClientEndpointInfo(false, IPAddress.Loopback, IPAddress.Any);
+			var pooled = await ((IValueTaskClientTransport) tcpTransport).GetPooledConnectionValueTaskAsync(ep, CancellationToken.None);
+			Assert.NotNull(pooled);
+			Assert.Equal(1, Volatile.Read(ref tcpAccepts));
+
+			// Stress 2500 rapid sequential pooled TCP queries to verify zero early-response drops in ReceiveLoopAsync
+			for (int i = 0; i < 2500; i++)
+			{
+				var seq = await tcpClient.ResolveValueTaskAsync(DomainName.Parse("seq-stress.example"), RecordType.A);
+				Assert.NotNull(seq);
+			}
+			Assert.Equal(1, Volatile.Read(ref tcpAccepts));
+		}
+		finally
+		{
+			tcpServer.Stop();
+		}
+	}
+
+	[Fact]
+	public async Task RecursiveResolver_Singleflight_GluelessFallback_And_RttOrdering_WorkCleanly()
+	{
+		var tracker = new ResolverServerTracker();
+		var fast = IPAddress.Parse("127.0.0.10");
+		var slow = IPAddress.Parse("127.0.0.11");
+		var failed = IPAddress.Parse("127.0.0.12");
+
+		for (int i = 0; i < 4; i++)
+		{
+			tracker.RecordMetric(fast, 2.0, succeeded: true);
+			tracker.RecordMetric(slow, 120.0, succeeded: true);
+		}
+		tracker.RecordMetric(failed, 2000.0, succeeded: false);
+
+		var sorted = tracker.SortByRtt(new[] { failed, slow, fast });
+		Assert.Equal(fast, sorted[0]);
+		Assert.Equal(slow, sorted[1]);
+		Assert.Equal(failed, sorted[2]);
+
+		// Verify glueless referral tries subsequent NS records after first NS fails, and singleflight coalesces concurrent identical queries
+		int udpCalls = 0;
+		var zoneName = DomainName.Parse("glueless.test");
+		var targetName = DomainName.Parse("www.glueless.test");
+		var badNsName = DomainName.Parse("badns.glueless-infra.test");
+		var goodNsName = DomainName.Parse("goodns.glueless-infra.test");
+
+		using var server = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+		server.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+		int serverPort = ((IPEndPoint) server.LocalEndPoint!).Port;
+
+		using var serverCts = new CancellationTokenSource();
+		var serverLoop = Task.Run(async () =>
+		{
+			byte[] buf = new byte[4096];
+			EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+			while (!serverCts.IsCancellationRequested)
+			{
+				SocketReceiveFromResult rx;
+				try
+				{
+					rx = await server.ReceiveFromAsync(buf, SocketFlags.None, remote, serverCts.Token);
+				}
+				catch (OperationCanceledException)
+				{
+					break;
+				}
+
+				var query = DnsMessage.Parse(new ArraySegment<byte>(buf, 0, rx.ReceivedBytes));
+				if (query.Questions.Count == 0)
+					continue;
+
+				var q = query.Questions[0];
+				if (q.Name.Equals(badNsName))
+				{
+					var nx = query.CreateResponseInstance();
+					nx.IsAuthoritiveAnswer = true;
+					nx.ReturnCode = ReturnCode.NxDomain;
+					nx.AuthorityRecords.Add(new SoaRecord(DomainName.Parse("glueless-infra.test"), 60, DomainName.Parse("ns.glueless-infra.test"), DomainName.Parse("hostmaster.glueless-infra.test"), 1, 60, 60, 60, 60));
+					var nxPkg = nx.Encode();
+					await server.SendToAsync(nxPkg.PayloadMemory, SocketFlags.None, rx.RemoteEndPoint, serverCts.Token);
+					nxPkg.ReturnPooledBuffer();
+					continue;
+				}
+
+				if (q.Name.Equals(goodNsName) && q.RecordType == RecordType.A)
+				{
+					var nsResp = query.CreateResponseInstance();
+					nsResp.IsAuthoritiveAnswer = true;
+					nsResp.ReturnCode = ReturnCode.NoError;
+					nsResp.AnswerRecords.Add(new ARecord(goodNsName, 60, IPAddress.Loopback));
+					var nsPkg = nsResp.Encode();
+					await server.SendToAsync(nsPkg.PayloadMemory, SocketFlags.None, rx.RemoteEndPoint, serverCts.Token);
+					nsPkg.ReturnPooledBuffer();
+					continue;
+				}
+
+				if (q.Name.Equals(targetName))
+				{
+					int call = Interlocked.Increment(ref udpCalls);
+					var resp = query.CreateResponseInstance();
+					resp.ReturnCode = ReturnCode.NoError;
+
+					if (call == 1)
+					{
+						// First hop returns glueless referral with bad NS first, good NS second
+						resp.IsAuthoritiveAnswer = false;
+						resp.AuthorityRecords.Add(new ARSoft.Tools.Net.Dns.NsRecord(zoneName, 60, badNsName));
+						resp.AuthorityRecords.Add(new ARSoft.Tools.Net.Dns.NsRecord(zoneName, 60, goodNsName));
+					}
+					else
+					{
+						await Task.Delay(30, serverCts.Token);
+						resp.IsAuthoritiveAnswer = true;
+						resp.AnswerRecords.Add(new ARecord(targetName, 60, IPAddress.Parse("198.51.100.77")));
+					}
+
+					var respPkg = resp.Encode();
+					await server.SendToAsync(respPkg.PayloadMemory, SocketFlags.None, rx.RemoteEndPoint, serverCts.Token);
+					respPkg.ReturnPooledBuffer();
+				}
+			}
+		});
+
+		try
+		{
+			using var defaultResolver = new RecursiveDnsResolver();
+			var transportsField = typeof(RecursiveDnsResolver).GetField("_transports", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+			var transports = (IClientTransport[]) transportsField!.GetValue(defaultResolver)!;
+			Assert.IsType<UdpClientTransport>(transports[0]);
+			Assert.IsType<TcpClientTransport>(transports[1]);
+
+			using var secResolver = new DnsSecRecursiveDnsResolver();
+			var secTransportsField = typeof(DnsSecRecursiveDnsResolver).GetField("_transports", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+			var secTransports = (IClientTransport[]) secTransportsField!.GetValue(secResolver)!;
+			Assert.IsType<UdpClientTransport>(secTransports[0]);
+			Assert.IsType<TcpClientTransport>(secTransports[1]);
+
+			using var customResolver = new RecursiveDnsResolver(new TestStaticHintStore(IPAddress.Loopback), new IClientTransport[] { new UdpClientTransport(serverPort) });
+
+			var singleflightTasks = Enumerable.Range(0, 6)
+				.Select(_ => customResolver.ResolveAsync<ARecord>(targetName, RecordType.A))
+				.ToArray();
+			var singleflightResults = await Task.WhenAll(singleflightTasks);
+
+			Assert.All(singleflightResults, list => Assert.Equal(IPAddress.Parse("198.51.100.77"), Assert.Single(list).Address));
+			// Mutating caller's returned list must not affect future cached results
+			singleflightResults[0].Clear();
+			Assert.Single(await customResolver.ResolveAsync<ARecord>(targetName, RecordType.A));
+			// Only 2 target queries hit the server: hop 1 referral + hop 2 authoritative answer (singleflight coalesced the other 5 callers)
+			Assert.Equal(2, Volatile.Read(ref udpCalls));
+		}
+		finally
+		{
+			serverCts.Cancel();
+			await serverLoop;
+		}
+	}
+
+	private sealed class TestStaticHintStore : IResolverHintStore
+	{
+		public TestStaticHintStore(params IPAddress[] roots) => RootServers = roots.ToList();
+		public IReadOnlyList<IPAddress> RootServers { get; }
+		public IReadOnlyList<DsRecord> RootKeys { get; } = Array.Empty<DsRecord>();
+	}
 }

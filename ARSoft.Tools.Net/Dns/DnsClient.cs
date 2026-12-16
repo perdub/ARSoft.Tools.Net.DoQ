@@ -76,6 +76,59 @@ namespace ARSoft.Tools.Net.Dns
 		public DnsClient(IEnumerable<IPAddress> dnsServers, IClientTransport[] transports, bool disposeTransport = false, int queryTimeout = 10000)
 			: base(dnsServers, queryTimeout, transports, disposeTransport) { }
 
+		internal DnsClient(IClientTransport[] transports, int queryTimeout)
+			: base(Array.Empty<IPAddress>(), queryTimeout, transports, false) { }
+
+		internal ValueTask<DnsMessage?> ResolveToServersValueTaskAsync(
+			DomainName name,
+			RecordType recordType,
+			RecordClass recordClass,
+			DnsQueryOptions? options,
+			IReadOnlyList<IPAddress> orderedServers,
+			int queryTimeout,
+			bool validateResponse,
+			bool enable0x20,
+			Action<IPAddress, double, bool>? serverMetricCallback,
+			CancellationToken token)
+		{
+			return SendMessageToServersValueTaskAsync(
+				CreateResolveMessage(name, recordType, recordClass, options),
+				orderedServers,
+				queryTimeout,
+				validateResponse,
+				enable0x20,
+				serverMetricCallback,
+				token);
+		}
+
+		private static DnsMessage CreateResolveMessage(DomainName name, RecordType recordType, RecordClass recordClass, DnsQueryOptions? options)
+		{
+			_ = name ?? throw new ArgumentNullException(nameof(name), "Name must be provided");
+
+			options ??= DnsQueryOptions.DefaultQueryOptions;
+
+			var message = new DnsMessage { IsQuery = true, OperationCode = OperationCode.Query };
+			message.IsRecursionDesired = options.IsRecursionDesired;
+			message.IsCheckingDisabled = options.IsCheckingDisabled;
+			message.EDnsOptions = options.EDnsOptions;
+			message.Questions.Add(new DnsQuestion(name, recordType, recordClass));
+			return message;
+		}
+
+		private static void ValidateCustomMessage(DnsMessage message)
+		{
+			_ = message ?? throw new ArgumentNullException(nameof(message));
+
+			if ((message.Questions == null) || (message.Questions.Count == 0))
+				throw new ArgumentException("At least one question must be provided", nameof(message));
+		}
+
+		private static void ValidateUpdateMessage(DnsUpdateMessage message)
+		{
+			_ = message ?? throw new ArgumentNullException(nameof(message));
+			_ = message.ZoneName ?? throw new ArgumentNullException("Zone name must be provided", nameof(message));
+		}
+
 		/// <summary>
 		///   Queries a dns server for specified records.
 		/// </summary>
@@ -86,19 +139,7 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public DnsMessage? Resolve(DomainName name, RecordType recordType = RecordType.A, RecordClass recordClass = RecordClass.INet, DnsQueryOptions? options = null)
 		{
-			_ = name ?? throw new ArgumentNullException(nameof(name), "Name must be provided");
-
-			DnsMessage message = new DnsMessage() { IsQuery = true, OperationCode = OperationCode.Query };
-
-			options ??= DnsQueryOptions.DefaultQueryOptions;
-
-			message.IsRecursionDesired = options.IsRecursionDesired;
-			message.IsCheckingDisabled = options.IsCheckingDisabled;
-			message.EDnsOptions = options.EDnsOptions;
-
-			message.Questions.Add(new DnsQuestion(name, recordType, recordClass));
-
-			return SendMessage(message);
+			return SendMessage(CreateResolveMessage(name, recordType, recordClass, options));
 		}
 
 		/// <summary>
@@ -112,19 +153,21 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public Task<DnsMessage?> ResolveAsync(DomainName name, RecordType recordType = RecordType.A, RecordClass recordClass = RecordClass.INet, DnsQueryOptions? options = null, CancellationToken token = default(CancellationToken))
 		{
-			_ = name ?? throw new ArgumentNullException(nameof(name), "Name must be provided");
+			return ResolveValueTaskAsync(name, recordType, recordClass, options, token).AsTask();
+		}
 
-			options ??= DnsQueryOptions.DefaultQueryOptions;
-
-			var message = new DnsMessage { IsQuery = true, OperationCode = OperationCode.Query };
-
-			message.IsRecursionDesired = options.IsRecursionDesired;
-			message.IsCheckingDisabled = options.IsCheckingDisabled;
-			message.EDnsOptions = options.EDnsOptions;
-
-			message.Questions.Add(new DnsQuestion(name, recordType, recordClass));
-
-			return SendMessageAsync(message, token);
+		/// <summary>
+		///   Queries a dns server for specified records as an asynchronous operation using ValueTask.
+		/// </summary>
+		/// <param name="name"> Domain, that should be queried </param>
+		/// <param name="recordType"> Type the should be queried </param>
+		/// <param name="recordClass"> Class the should be queried </param>
+		/// <param name="options"> Options for the query </param>
+		/// <param name="token"> The token to monitor cancellation requests </param>
+		/// <returns> The complete response of the dns server </returns>
+		public ValueTask<DnsMessage?> ResolveValueTaskAsync(DomainName name, RecordType recordType = RecordType.A, RecordClass recordClass = RecordClass.INet, DnsQueryOptions? options = null, CancellationToken token = default(CancellationToken))
+		{
+			return SendMessageValueTaskAsync(CreateResolveMessage(name, recordType, recordClass, options), token);
 		}
 
 		/// <summary>
@@ -134,11 +177,7 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public DnsMessage? SendMessage(DnsMessage message)
 		{
-			_ = message ?? throw new ArgumentNullException(nameof(message));
-
-			if ((message.Questions == null) || (message.Questions.Count == 0))
-				throw new ArgumentException("At least one question must be provided", nameof(message));
-
+			ValidateCustomMessage(message);
 			return SendMessage<DnsMessage>(message);
 		}
 
@@ -150,12 +189,19 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public Task<DnsMessage?> SendMessageAsync(DnsMessage message, CancellationToken token = default(CancellationToken))
 		{
-			_ = message ?? throw new ArgumentNullException(nameof(message));
+			return SendMessageValueTaskAsync(message, token).AsTask();
+		}
 
-			if ((message.Questions == null) || (message.Questions.Count == 0))
-				throw new ArgumentException("At least one question must be provided", nameof(message));
-
-			return SendMessageAsync<DnsMessage>(message, token);
+		/// <summary>
+		///   Send a custom message to the dns server and returns the answer as an asynchronous operation using ValueTask.
+		/// </summary>
+		/// <param name="message"> Message, that should be send to the dns server </param>
+		/// <param name="token"> The token to monitor cancellation requests </param>
+		/// <returns> The complete response of the dns server </returns>
+		public ValueTask<DnsMessage?> SendMessageValueTaskAsync(DnsMessage message, CancellationToken token = default(CancellationToken))
+		{
+			ValidateCustomMessage(message);
+			return SendMessageValueTaskAsync<DnsMessage>(message, token);
 		}
 
 		/// <summary>
@@ -165,9 +211,7 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public DnsUpdateMessage? SendUpdate(DnsUpdateMessage message)
 		{
-			_ = message ?? throw new ArgumentNullException(nameof(message));
-			_ = message.ZoneName ?? throw new ArgumentNullException("Zone name must be provided", nameof(message));
-
+			ValidateUpdateMessage(message);
 			return SendMessage(message);
 		}
 
@@ -179,10 +223,19 @@ namespace ARSoft.Tools.Net.Dns
 		/// <returns> The complete response of the dns server </returns>
 		public Task<DnsUpdateMessage?> SendUpdateAsync(DnsUpdateMessage message, CancellationToken token = default(CancellationToken))
 		{
-			_ = message ?? throw new ArgumentNullException(nameof(message));
-			_ = message.ZoneName ?? throw new ArgumentNullException("Zone name must be provided", nameof(message));
+			return SendUpdateValueTaskAsync(message, token).AsTask();
+		}
 
-			return SendMessageAsync(message, token);
+		/// <summary>
+		///   Send an dynamic update to the dns server and returns the answer as an asynchronous operation using ValueTask.
+		/// </summary>
+		/// <param name="message"> Update, that should be send to the dns server </param>
+		/// <param name="token"> The token to monitor cancellation requests </param>
+		/// <returns> The complete response of the dns server </returns>
+		public ValueTask<DnsUpdateMessage?> SendUpdateValueTaskAsync(DnsUpdateMessage message, CancellationToken token = default(CancellationToken))
+		{
+			ValidateUpdateMessage(message);
+			return SendMessageValueTaskAsync(message, token);
 		}
 
 		/// <summary>

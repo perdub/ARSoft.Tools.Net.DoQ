@@ -49,6 +49,11 @@ public class DnsRawPackage
 		return Interlocked.CompareExchange(ref _messageIdentification, parsed, null) ?? parsed;
 	}
 
+	internal void SetMessageIdentification(DnsMessageIdentification identification)
+	{
+		_messageIdentification = identification;
+	}
+
 	/// <summary>
 	///   Gets the length of the raw DNS package without length header
 	/// </summary>

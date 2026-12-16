@@ -91,7 +91,8 @@ namespace ARSoft.Tools.Net.Dns
 		protected TMessage? SendMessage<TMessage>(TMessage query)
 			where TMessage : DnsMessageBase, new()
 		{
-			return SendMessageAsync<TMessage>(query, CancellationToken.None).GetAwaiter().GetResult();
+			var vt = SendMessageValueTaskAsync<TMessage>(query, CancellationToken.None);
+			return vt.IsCompletedSuccessfully ? vt.Result : vt.AsTask().GetAwaiter().GetResult();
 		}
 
 		protected List<TMessage> SendMessageParallel<TMessage>(TMessage message)
@@ -103,7 +104,13 @@ namespace ARSoft.Tools.Net.Dns
 		private bool ValidateResponse<TMessage>(TMessage message, TMessage response)
 			where TMessage : DnsMessageBase
 		{
-			if (IsResponseValidationEnabled)
+			return ValidateResponse(message, response, IsResponseValidationEnabled);
+		}
+
+		private static bool ValidateResponse<TMessage>(TMessage message, TMessage response, bool isResponseValidationEnabled)
+			where TMessage : DnsMessageBase
+		{
+			if (isResponseValidationEnabled)
 			{
 				return message.ValidateResponse(response);
 			}
@@ -114,17 +121,31 @@ namespace ARSoft.Tools.Net.Dns
 		private DnsRawPackage PrepareMessage<TMessage>(TMessage message, out SelectTsigKey? tsigKeySelector, out byte[]? tsigOriginalMac)
 			where TMessage : DnsMessageBase, new()
 		{
+			return PrepareMessage(message, Is0x20ValidationEnabled, out tsigKeySelector, out tsigOriginalMac);
+		}
+
+		private static DnsRawPackage PrepareMessage<TMessage>(TMessage message, bool is0x20ValidationEnabled, out SelectTsigKey? tsigKeySelector, out byte[]? tsigOriginalMac)
+			where TMessage : DnsMessageBase, new()
+		{
 			if (message.TransactionID == 0)
 			{
-				message.TransactionID = (ushort) RandomNumberGenerator.GetInt32(1, 0xffff);
+				message.TransactionID = DnsMessageBase.NextTransactionId();
 			}
 
-			if (Is0x20ValidationEnabled)
+			if (is0x20ValidationEnabled)
 			{
 				message.Add0x20Bits();
 			}
 
 			var package = message.Encode(null, false, out tsigOriginalMac);
+
+			DnsQuestion? idQuestion = message switch
+			{
+				DnsRecordMessageBase rec when rec.Questions.Count > 0 => rec.Questions[0],
+				DynamicUpdate.DnsUpdateMessage upd => new DnsQuestion(upd.ZoneName, RecordType.Soa, RecordClass.INet),
+				_ => null
+			};
+			package.SetMessageIdentification(new DnsMessageIdentification(message.TransactionID, idQuestion));
 
 			if (message.TSigOptions != null)
 			{
@@ -138,16 +159,51 @@ namespace ARSoft.Tools.Net.Dns
 			return package;
 		}
 
-		protected async Task<TMessage?> SendMessageAsync<TMessage>(TMessage query, CancellationToken token)
+		protected Task<TMessage?> SendMessageAsync<TMessage>(TMessage query, CancellationToken token)
 			where TMessage : DnsMessageBase, new()
 		{
-			var package = PrepareMessage(query, out var tsigKeySelector, out var tsigOriginalMac);
+			return SendMessageValueTaskAsync<TMessage>(query, token).AsTask();
+		}
+
+		protected ValueTask<TMessage?> SendMessageValueTaskAsync<TMessage>(TMessage query, CancellationToken token)
+			where TMessage : DnsMessageBase, new()
+		{
+			return SendMessageValueTaskAsync(query, _endpointInfos, null, QueryTimeout, IsResponseValidationEnabled, Is0x20ValidationEnabled, null, token);
+		}
+
+		internal ValueTask<TMessage?> SendMessageToServersValueTaskAsync<TMessage>(
+			TMessage query,
+			IReadOnlyList<IPAddress> orderedServers,
+			int queryTimeout,
+			bool validateResponse,
+			bool enable0x20,
+			Action<IPAddress, double, bool>? serverMetricCallback,
+			CancellationToken token)
+			where TMessage : DnsMessageBase, new()
+		{
+			return SendMessageValueTaskAsync(query, null, orderedServers, queryTimeout, validateResponse, enable0x20, serverMetricCallback, token);
+		}
+
+		private async ValueTask<TMessage?> SendMessageValueTaskAsync<TMessage>(
+			TMessage query,
+			IReadOnlyList<DnsClientEndpointInfo>? endpoints,
+			IReadOnlyList<IPAddress>? orderedServers,
+			int queryTimeout,
+			bool validateResponse,
+			bool enable0x20,
+			Action<IPAddress, double, bool>? serverMetricCallback,
+			CancellationToken token)
+			where TMessage : DnsMessageBase, new()
+		{
+			var package = PrepareMessage(query, enable0x20, out var tsigKeySelector, out var tsigOriginalMac);
 
 			try
 			{
 				TMessage? response = null;
 				HashSet<(IClientTransport Transport, DnsClientEndpointInfo Endpoint)>? skipReconnectPairs = null;
+				DnsClientEndpointInfo[]? cachedOrderedEndpoints = null;
 				bool isReliableRequested = query.IsReliableSendingRequested;
+				int endpointCount = endpoints != null ? endpoints.Count : orderedServers!.Count;
 
 				for (int pass = 0; pass < 2; pass++)
 				{
@@ -165,17 +221,36 @@ namespace ARSoft.Tools.Net.Dns
 						if (isReliableRequested && !transport.SupportsReliableTransfer)
 							continue;
 
-						for (int ei = 0; ei < _endpointInfos.Count; ei++)
+						for (int ei = 0; ei < endpointCount; ei++)
 						{
 							if (token.IsCancellationRequested)
 								return response;
 
-							var endpointInfo = _endpointInfos[ei];
+							DnsClientEndpointInfo? endpointInfo;
+							if (endpoints != null)
+							{
+								endpointInfo = endpoints[ei];
+							}
+							else
+							{
+								cachedOrderedEndpoints ??= new DnsClientEndpointInfo[endpointCount];
+								endpointInfo = cachedOrderedEndpoints[ei];
+								if (endpointInfo == null)
+								{
+									var serverAddr = orderedServers![ei];
+									if (serverAddr.AddressFamily == AddressFamily.InterNetworkV6 && !CanUseIPv6Endpoint(serverAddr))
+										continue;
+
+									endpointInfo = new DnsClientEndpointInfo(false, serverAddr, serverAddr.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any);
+									cachedOrderedEndpoints[ei] = endpointInfo;
+								}
+							}
 
 							if (!isPooledPass && skipReconnectPairs != null && skipReconnectPairs.Contains((transport, endpointInfo)))
 								continue;
 
 							IClientConnection? connection = null;
+							long metricStartTimestamp = (!isPooledPass && serverMetricCallback != null) ? Stopwatch.GetTimestamp() : 0;
 
 							try
 							{
@@ -183,26 +258,36 @@ namespace ARSoft.Tools.Net.Dns
 								{
 									connection = isPooledPass
 										? await vtTransport.GetPooledConnectionValueTaskAsync(endpointInfo, token)
-										: await vtTransport.ConnectValueTaskAsync(endpointInfo, QueryTimeout, token);
+										: await vtTransport.ConnectValueTaskAsync(endpointInfo, queryTimeout, token);
 								}
 								else
 								{
 									connection = isPooledPass
 										? await transport.GetPooledConnectionAsync(endpointInfo, token)
-										: await transport.ConnectAsync(endpointInfo, QueryTimeout, token);
+										: await transport.ConnectAsync(endpointInfo, queryTimeout, token);
 								}
 
 								if (connection == null)
+								{
+									if (!isPooledPass && serverMetricCallback != null && !token.IsCancellationRequested)
+										serverMetricCallback(endpointInfo.DestinationAddress, Stopwatch.GetElapsedTime(metricStartTimestamp).TotalMilliseconds, false);
 									continue;
+								}
+
+								if (isPooledPass && serverMetricCallback != null)
+									metricStartTimestamp = Stopwatch.GetTimestamp();
 
 								var maybeReceived = await SendMessageCoreAsync<TMessage>(package, connection, tsigKeySelector, tsigOriginalMac, token);
 
-								if (maybeReceived is { } receivedMessage && ValidateResponse(query, receivedMessage.Message))
+								if (maybeReceived is { } receivedMessage && ValidateResponse(query, receivedMessage.Message, validateResponse))
 								{
 									connection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
 
 									if (receivedMessage.Message.ReturnCode == ReturnCode.ServerFailure)
 									{
+										if (serverMetricCallback != null)
+											serverMetricCallback(endpointInfo.DestinationAddress, Stopwatch.GetElapsedTime(metricStartTimestamp).TotalMilliseconds, false);
+
 										response = receivedMessage.Message;
 										if (isPooledPass)
 										{
@@ -212,6 +297,9 @@ namespace ARSoft.Tools.Net.Dns
 										continue;
 									}
 
+									if (serverMetricCallback != null)
+										serverMetricCallback(endpointInfo.DestinationAddress, Stopwatch.GetElapsedTime(metricStartTimestamp).TotalMilliseconds, true);
+
 									if (!receivedMessage.Message.IsReliableResendingRequested)
 										return receivedMessage.Message;
 
@@ -220,36 +308,18 @@ namespace ARSoft.Tools.Net.Dns
 									if (resendTransport != null)
 									{
 										var resendEndpoint = new DnsClientEndpointInfo(false, receivedMessage.ResponderAddress.Address, receivedMessage.LocalAddress.Address);
-										using (var resendConnection = resendTransport is IValueTaskClientTransport vtResend
-											       ? await vtResend.ConnectValueTaskAsync(resendEndpoint, QueryTimeout, token)
-											       : await resendTransport.ConnectAsync(resendEndpoint, QueryTimeout, token))
-										{
-											if (resendConnection == null)
-											{
-												response = receivedMessage.Message;
-											}
-											else
-											{
-												var maybeResend = await SendMessageCoreAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
+										var resendResponse = await TryResendReliableAsync(query, package, resendTransport, resendEndpoint, tsigKeySelector, tsigOriginalMac, queryTimeout, validateResponse, token);
+										if (resendResponse != null)
+											return resendResponse;
 
-												if ((maybeResend is { } resendResponse)
-												    && ValidateResponse(query, resendResponse.Message)
-												    && ((resendResponse.Message.ReturnCode != ReturnCode.ServerFailure)))
-												{
-													resendConnection.RestartIdleTimeout(receivedMessage.Message.GetEDnsKeepAliveTimeout());
-													return resendResponse.Message;
-												}
-												else
-												{
-													resendConnection.MarkFaulty();
-													response = receivedMessage.Message;
-												}
-											}
-										}
+										response = receivedMessage.Message;
 									}
 								}
 								else
 								{
+									if (!isPooledPass && serverMetricCallback != null && !token.IsCancellationRequested)
+										serverMetricCallback(endpointInfo.DestinationAddress, Stopwatch.GetElapsedTime(metricStartTimestamp).TotalMilliseconds, false);
+
 									connection.MarkFaulty();
 									if (isPooledPass && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
 									{
@@ -261,6 +331,9 @@ namespace ARSoft.Tools.Net.Dns
 							catch (Exception e)
 							{
 								Trace.TraceError("Error on dns query: " + e);
+								if (!isPooledPass && serverMetricCallback != null && !token.IsCancellationRequested)
+									serverMetricCallback(endpointInfo.DestinationAddress, Stopwatch.GetElapsedTime(metricStartTimestamp).TotalMilliseconds, false);
+
 								connection?.MarkFaulty();
 								if (isPooledPass && connection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
 								{
@@ -285,6 +358,78 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				package.ReturnPooledBuffer();
 			}
+		}
+
+		private async ValueTask<TMessage?> TryResendReliableAsync<TMessage>(
+			TMessage query,
+			DnsRawPackage package,
+			IClientTransport resendTransport,
+			DnsClientEndpointInfo resendEndpoint,
+			SelectTsigKey? tsigKeySelector,
+			byte[]? tsigOriginalMac,
+			int queryTimeout,
+			bool validateResponse,
+			CancellationToken token)
+			where TMessage : DnsMessageBase, new()
+		{
+			var vtResend = resendTransport as IValueTaskClientTransport;
+
+			if (resendTransport.SupportsPooledConnections)
+			{
+				IClientConnection? pooledConnection = null;
+				try
+				{
+					pooledConnection = vtResend != null
+						? await vtResend.GetPooledConnectionValueTaskAsync(resendEndpoint, token)
+						: await resendTransport.GetPooledConnectionAsync(resendEndpoint, token);
+
+					if (pooledConnection != null)
+					{
+						var maybePooledResend = await SendMessageCoreAsync<TMessage>(package, pooledConnection, tsigKeySelector, tsigOriginalMac, token);
+						if (maybePooledResend is { } pooledResend
+						    && ValidateResponse(query, pooledResend.Message, validateResponse)
+						    && pooledResend.Message.ReturnCode != ReturnCode.ServerFailure)
+						{
+							pooledConnection.RestartIdleTimeout(pooledResend.Message.GetEDnsKeepAliveTimeout());
+							return pooledResend.Message;
+						}
+
+						pooledConnection.MarkFaulty();
+						if (pooledConnection is IPooledReconnectHint { ShouldReconnectOnFailure: false })
+							return null;
+					}
+				}
+				catch (Exception e)
+				{
+					Trace.TraceError("Error on pooled reliable resend: " + e);
+					pooledConnection?.MarkFaulty();
+					if (pooledConnection is IPooledReconnectHint { ShouldReconnectOnFailure: false } || token.IsCancellationRequested)
+						return null;
+				}
+				finally
+				{
+					pooledConnection?.Dispose();
+				}
+			}
+
+			using var resendConnection = vtResend != null
+				? await vtResend.ConnectValueTaskAsync(resendEndpoint, queryTimeout, token)
+				: await resendTransport.ConnectAsync(resendEndpoint, queryTimeout, token);
+
+			if (resendConnection == null)
+				return null;
+
+			var maybeResend = await SendMessageCoreAsync<TMessage>(package, resendConnection, tsigKeySelector, tsigOriginalMac, token);
+			if (maybeResend is { } resendResponse
+			    && ValidateResponse(query, resendResponse.Message, validateResponse)
+			    && resendResponse.Message.ReturnCode != ReturnCode.ServerFailure)
+			{
+				resendConnection.RestartIdleTimeout(resendResponse.Message.GetEDnsKeepAliveTimeout());
+				return resendResponse.Message;
+			}
+
+			resendConnection.MarkFaulty();
+			return null;
 		}
 
 		private IClientTransport? FindReliableResendTransport(int packageLength, IClientTransport currentTransport)
@@ -600,7 +745,6 @@ namespace ARSoft.Tools.Net.Dns
 					}).ToList();
 		}
 
-		private static readonly IPAddress _ipvMappedNetworkAddress = IPAddress.Parse("0:0:0:0:0:FFFF::");
 		private static readonly bool _isIPv6Enabled;
 		private static readonly bool _isIPv6LoopbackEnabled;
 
@@ -611,8 +755,21 @@ namespace ARSoft.Tools.Net.Dns
 
 		private static bool IsIPv6Enabled => _isIPv6Enabled;
 
-		private static bool CanUseIPv6Endpoint(IPAddress address)
+		internal static bool HasGlobalIPv6 => _isIPv6Enabled;
+
+		internal static bool CanUseIPv6Endpoint(IPAddress address)
 			=> _isIPv6Enabled || (IPAddress.IsLoopback(address) && _isIPv6LoopbackEnabled);
+
+		internal static bool IsUsableGlobalIPv6Address(IPAddress a)
+		{
+			if (IPAddress.IsLoopback(a) || a.AddressFamily != AddressFamily.InterNetworkV6 || a.IsIPv6Teredo)
+				return false;
+
+			Span<byte> addrBytes = stackalloc byte[16];
+			return a.TryWriteBytes(addrBytes, out int written)
+			       && written == 16
+			       && (addrBytes[0] & 0xE0) == 0x20;
+		}
 
 		private static void DetectIPv6Capabilities(out bool hasGlobalIPv6, out bool hasLoopbackIPv6)
 		{
@@ -649,8 +806,7 @@ namespace ARSoft.Tools.Net.Dns
 
 				foreach (var ua in nic.GetIPProperties().UnicastAddresses)
 				{
-					var a = ua.Address;
-					if (!IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetworkV6) && !a.IsIPv6LinkLocal && !a.IsIPv6Teredo && !a.GetNetworkAddress(96).Equals(_ipvMappedNetworkAddress))
+					if (IsUsableGlobalIPv6Address(ua.Address))
 					{
 						hasGlobalIPv6 = true;
 						break;

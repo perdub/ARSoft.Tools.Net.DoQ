@@ -99,6 +99,7 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 		try
 		{
 			var client = await _tcpListener.AcceptTcpClientAsync(token);
+			client.NoDelay = true;
 			client.SendTimeout = Timeout;
 			client.ReceiveTimeout = Timeout;
 
@@ -129,6 +130,7 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 	{
 		protected readonly TTransport TransportInternal;
 		private readonly byte[] _lengthBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
+		private readonly SemaphoreSlim _sendLock = new(1, 1);
 		private Stream? _stream;
 
 		protected TcpClient Client { get; }
@@ -243,19 +245,68 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 		public virtual Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = default)
 			=> SendValueTaskAsync(package, token).AsTask();
 
-		public virtual async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
+		public virtual ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
 			if (_stream == null)
-				return false;
+				return new ValueTask<bool>(false);
 
+			if (_sendLock.Wait(0))
+			{
+				ValueTask writeTask;
+				try
+				{
+					writeTask = _stream.WriteAsync(package.FramedMemory, token);
+				}
+				catch
+				{
+					_sendLock.Release();
+					return new ValueTask<bool>(false);
+				}
+
+				if (writeTask.IsCompletedSuccessfully)
+				{
+					_sendLock.Release();
+					return new ValueTask<bool>(true);
+				}
+
+				return AwaitWriteReleaseLockAsync(writeTask);
+			}
+
+			return SendSlowAsync(package, token);
+		}
+
+		private async ValueTask<bool> AwaitWriteReleaseLockAsync(ValueTask writeTask)
+		{
 			try
 			{
-				await _stream.WriteAsync(package.FramedMemory, token);
+				await writeTask;
 				return true;
 			}
 			catch
 			{
 				return false;
+			}
+			finally
+			{
+				_sendLock.Release();
+			}
+		}
+
+		private async ValueTask<bool> SendSlowAsync(DnsRawPackage package, CancellationToken token)
+		{
+			await _sendLock.WaitAsync(token);
+			try
+			{
+				await _stream!.WriteAsync(package.FramedMemory, token);
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+			finally
+			{
+				_sendLock.Release();
 			}
 		}
 

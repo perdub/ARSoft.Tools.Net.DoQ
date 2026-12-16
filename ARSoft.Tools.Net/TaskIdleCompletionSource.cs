@@ -23,6 +23,7 @@ internal class TaskIdleCompletionSource : IDisposable
 	private readonly TaskCompletionSource _tcs = new();
 	private readonly Timer _timer;
 	private TimeSpan _timeout;
+	private bool _disposed;
 
 	public TaskIdleCompletionSource(TimeSpan idleTimeout)
 	{
@@ -36,7 +37,7 @@ internal class TaskIdleCompletionSource : IDisposable
 	{
 		lock (_tcs)
 		{
-			if (_tcs.Task.IsCompleted)
+			if (_disposed || _tcs.Task.IsCompleted)
 				return false;
 
 			_timeout = newIdleTimeout;
@@ -49,7 +50,7 @@ internal class TaskIdleCompletionSource : IDisposable
 	{
 		lock (_tcs)
 		{
-			if (_tcs.Task.IsCompleted)
+			if (_disposed || _tcs.Task.IsCompleted)
 				return;
 
 			_timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -60,7 +61,7 @@ internal class TaskIdleCompletionSource : IDisposable
 	{
 		lock (_tcs)
 		{
-			if (_tcs.Task.IsCompleted)
+			if (_disposed || _tcs.Task.IsCompleted)
 				return;
 
 			_timer.Change(_timeout, Timeout.InfiniteTimeSpan);
@@ -71,6 +72,10 @@ internal class TaskIdleCompletionSource : IDisposable
 	{
 		lock (_tcs)
 		{
+			if (_disposed)
+				return;
+
+			_disposed = true;
 			_tcs.TrySetResult();
 			_timer.Dispose();
 		}
@@ -80,10 +85,12 @@ internal class TaskIdleCompletionSource : IDisposable
 	{
 		lock (_tcs)
 		{
-			if (_tcs.Task.IsCompleted)
+			if (_disposed)
 				return;
-		}
 
-		_timer.Dispose();
+			_disposed = true;
+			_tcs.TrySetCanceled();
+			_timer.Dispose();
+		}
 	}
 }

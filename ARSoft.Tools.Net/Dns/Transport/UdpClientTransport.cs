@@ -64,7 +64,7 @@ namespace ARSoft.Tools.Net.Dns
 			_port = port;
 		}
 
-		private const int MaxUdpReceiveBufferSize = 65536;
+		private const int MaxUdpReceiveBufferSize = 4096;
 		private const int MaxUdpReceivePayloadSize = MaxUdpReceiveBufferSize - DnsRawPackage.LENGTH_HEADER_LENGTH;
 
 		/// <summary>
@@ -130,13 +130,18 @@ namespace ARSoft.Tools.Net.Dns
 			private readonly UdpClientTransport _transport;
 			private readonly DnsClientEndpointInfo _endpointInfo;
 			private readonly Socket _socket;
+			private readonly IPEndPoint _remoteEndPoint;
+			private readonly IPEndPoint _localEndPoint;
 			private readonly int _queryTimeout;
+			private CancellationTokenSource? _timeoutCts;
 
 			public UdpClientConnection(UdpClientTransport transport, DnsClientEndpointInfo endpointInfo, Socket socket, int queryTimeout)
 			{
 				_transport = transport;
 				_endpointInfo = endpointInfo;
 				_socket = socket;
+				_remoteEndPoint = (IPEndPoint) socket.RemoteEndPoint!;
+				_localEndPoint = (IPEndPoint) socket.LocalEndPoint!;
 				_queryTimeout = queryTimeout;
 			}
 
@@ -149,7 +154,10 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				try
 				{
-					var sentBytes = await _socket.SendAsync(package.PayloadMemory, SocketFlags.None, token).WithTimeout(_queryTimeout, token);
+					var sendVt = _socket.SendAsync(package.PayloadMemory, SocketFlags.None, token);
+					int sentBytes = sendVt.IsCompletedSuccessfully
+						? sendVt.Result
+						: await sendVt.WithTimeout(_queryTimeout, token);
 
 					if (sentBytes < package.Length)
 					{
@@ -166,13 +174,39 @@ namespace ARSoft.Tools.Net.Dns
 				}
 			}
 
-			private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token)
+			private CancellationToken BeginReceiveTimeout(CancellationToken token, out CancellationTokenSource? linkedCts)
+			{
+				if (_queryTimeout <= 0)
+				{
+					linkedCts = null;
+					return token;
+				}
+
+				if (token.CanBeCanceled)
+				{
+					linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+					linkedCts.CancelAfter(_queryTimeout);
+					return linkedCts.Token;
+				}
+
+				linkedCts = null;
+				if (_timeoutCts == null || !_timeoutCts.TryReset())
+				{
+					_timeoutCts?.Dispose();
+					_timeoutCts = new CancellationTokenSource();
+				}
+
+				_timeoutCts.CancelAfter(_queryTimeout);
+				return _timeoutCts.Token;
+			}
+
+			private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken receiveToken)
 			{
 				var buffer = ArrayPool<byte>.Shared.Rent(MaxUdpReceiveBufferSize);
 
 				try
 				{
-					var length = await _socket.ReceiveAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, MaxUdpReceivePayloadSize), SocketFlags.None, token).WithTimeout(_queryTimeout, token);
+					var length = await _socket.ReceiveAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, MaxUdpReceivePayloadSize), SocketFlags.None, receiveToken);
 
 					if (length == 0)
 					{
@@ -183,7 +217,7 @@ namespace ARSoft.Tools.Net.Dns
 
 					BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) length);
 
-					return new DnsReceivedRawPackage(buffer, length, (IPEndPoint) _socket.RemoteEndPoint!, (IPEndPoint) _socket.LocalEndPoint!, isPooled: true);
+					return new DnsReceivedRawPackage(buffer, length, _remoteEndPoint, _localEndPoint, isPooled: true);
 				}
 				catch
 				{
@@ -198,25 +232,41 @@ namespace ARSoft.Tools.Net.Dns
 
 			public async ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 			{
-				DnsReceivedRawPackage? package;
-				while ((package = await ReceiveSingleValueTaskAsync(token)) != null)
+				CancellationToken effectiveToken = BeginReceiveTimeout(token, out var linkedCts);
+				try
 				{
-					try
+					DnsReceivedRawPackage? package;
+					while ((package = await ReceiveSingleValueTaskAsync(effectiveToken)) != null)
 					{
-						if (package.MessageIdentification.Equals(identification))
-							return package;
-					}
-					catch
-					{
+						try
+						{
+							if (package.MessageIdentification.Equals(identification))
+								return package;
+						}
+						catch
+						{
+							package.ReturnPooledBuffer();
+							MarkFaulty();
+							return null;
+						}
+
 						package.ReturnPooledBuffer();
-						MarkFaulty();
-						return null;
 					}
 
-					package.ReturnPooledBuffer();
+					return null;
 				}
-
-				return null;
+				finally
+				{
+					linkedCts?.Dispose();
+					if (_timeoutCts != null)
+					{
+						if (!_timeoutCts.TryReset())
+						{
+							_timeoutCts.Dispose();
+							_timeoutCts = null;
+						}
+					}
+				}
 			}
 
 			void IClientConnection.RestartIdleTimeout(TimeSpan? timeout)
@@ -233,6 +283,7 @@ namespace ARSoft.Tools.Net.Dns
 
 			public void Dispose()
 			{
+				_timeoutCts?.Dispose();
 				_socket.TryDispose();
 			}
 		}

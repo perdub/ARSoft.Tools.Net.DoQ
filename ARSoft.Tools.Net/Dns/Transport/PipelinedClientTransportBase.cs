@@ -16,8 +16,10 @@
 // limitations under the License.
 #endregion
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Threading;
+using System.Threading.Tasks.Sources;
 
 namespace ARSoft.Tools.Net.Dns;
 
@@ -26,8 +28,32 @@ namespace ARSoft.Tools.Net.Dns;
 /// </summary>
 public abstract class PipelinedClientTransportBase : IClientTransport, IValueTaskClientTransport
 {
-	private readonly Dictionary<IPAddress, Task<PipelinedClientConnection?>> _pool = new();
+	private sealed class PoolEntry
+	{
+		private Task<PipelinedClientConnection?>? _connectTask;
+
+		public Task<PipelinedClientConnection?>? ConnectTask => Volatile.Read(ref _connectTask);
+
+		public Task<PipelinedClientConnection?> GetOrStart(PipelinedClientTransportBase transport, DnsClientEndpointInfo endpointInfo, int queryTimeout)
+		{
+			var existing = Volatile.Read(ref _connectTask);
+			if (existing != null)
+				return existing;
+
+			lock (this)
+			{
+				return _connectTask ??= transport.CreateConnectTask(endpointInfo, queryTimeout);
+			}
+		}
+	}
+
+	private readonly ConcurrentDictionary<IPAddress, PoolEntry> _pool = new();
 	private readonly int _port;
+
+	/// <summary>
+	///   Gets or sets the idle timeout for pooled connections
+	/// </summary>
+	public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
 	/// <summary>
 	///   The maximum allowed size of queries in bytes
@@ -72,53 +98,48 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 		if (endpointInfo.IsMulticast)
 			throw new NotSupportedException("Multicast is not supported on pipelined transports");
 
-		Task<PipelinedClientConnection?>? connectTask;
-		lock (_pool)
-		{
-			_pool.TryGetValue(endpointInfo.DestinationAddress, out connectTask);
-		}
+		if (token.IsCancellationRequested)
+			return ValueTask.FromCanceled<IClientConnection?>(token);
 
-		if (connectTask == null)
+		var address = endpointInfo.DestinationAddress;
+		if (_pool.TryGetValue(address, out var entry) && entry.ConnectTask is { IsCompleted: true } completedTask)
 		{
-			connectTask = CreateConnectTask(endpointInfo, queryTimeout);
-
-			lock (_pool)
+			var existingCon = completedTask.IsCompletedSuccessfully ? completedTask.Result : null;
+			if (existingCon == null || !existingCon.IsAlive)
 			{
-				if (!_pool.TryAdd(endpointInfo.DestinationAddress, connectTask))
-				{
-					connectTask = _pool[endpointInfo.DestinationAddress];
-				}
+				_pool.TryRemove(new KeyValuePair<IPAddress, PoolEntry>(address, entry));
+				existingCon?.MarkFaulty();
+				entry = null;
 			}
 		}
+
+		entry ??= _pool.GetOrAdd(address, static _ => new PoolEntry());
+		var connectTask = entry.GetOrStart(this, endpointInfo, queryTimeout);
 
 		if (connectTask.IsCompletedSuccessfully)
 		{
 			var con = connectTask.Result;
 			if (con == null || !con.IsAlive)
 			{
-				lock (_pool)
-				{
-					if (_pool.TryGetValue(endpointInfo.DestinationAddress, out var poolTask) && connectTask == poolTask)
-						_pool.Remove(endpointInfo.DestinationAddress);
-				}
+				_pool.TryRemove(new KeyValuePair<IPAddress, PoolEntry>(address, entry));
+				con?.MarkFaulty();
+				return new ValueTask<IClientConnection?>(result: null);
 			}
 
 			return new ValueTask<IClientConnection?>(con);
 		}
 
-		return AwaitConnectAsync(endpointInfo, connectTask, token);
+		return AwaitConnectAsync(address, entry, connectTask, token);
 	}
 
-	private async ValueTask<IClientConnection?> AwaitConnectAsync(DnsClientEndpointInfo endpointInfo, Task<PipelinedClientConnection?> connectTask, CancellationToken token)
+	private async ValueTask<IClientConnection?> AwaitConnectAsync(IPAddress address, PoolEntry entry, Task<PipelinedClientConnection?> connectTask, CancellationToken token)
 	{
 		var con = await connectTask.WaitAsync(token);
 		if (con == null || !con.IsAlive)
 		{
-			lock (_pool)
-			{
-				if (_pool.TryGetValue(endpointInfo.DestinationAddress, out var poolTask) && connectTask == poolTask)
-					_pool.Remove(endpointInfo.DestinationAddress);
-			}
+			_pool.TryRemove(new KeyValuePair<IPAddress, PoolEntry>(address, entry));
+			con?.MarkFaulty();
+			return null;
 		}
 
 		return con;
@@ -146,139 +167,350 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 
 	internal ValueTask<IClientConnection?> GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token = default)
 	{
-		Task<PipelinedClientConnection?>? connectTask;
+		if (!_pool.TryGetValue(endpointInfo.DestinationAddress, out var entry))
+			return new ValueTask<IClientConnection?>(result: null);
 
-		lock (_pool)
-		{
-			if (_pool.TryGetValue(endpointInfo.DestinationAddress, out connectTask)
-			    && connectTask.IsCompleted
-			    && (connectTask.Result == null || !connectTask.Result.IsAlive))
-			{
-				try
-				{
-					_pool.Remove(endpointInfo.DestinationAddress);
-					if (connectTask.Result != null)
-#pragma warning disable CA2016
-#pragma warning disable IDE0079
-#pragma warning disable CS4014
-						// ReSharper disable once MethodSupportsCancellation
-						Task.Run(() => connectTask.Result.MarkFaulty());
-#pragma warning restore CS4014
-#pragma warning restore IDE0079
-#pragma warning restore CA2016
-				}
-				catch
-				{
-					// ignored
-				}
-
-				return new ValueTask<IClientConnection?>(result: null);
-			}
-		}
-
+		var connectTask = entry.ConnectTask;
 		if (connectTask == null)
 			return new ValueTask<IClientConnection?>(result: null);
 
-		if (connectTask.IsCompletedSuccessfully)
-			return new ValueTask<IClientConnection?>(connectTask.Result);
+		if (connectTask.IsCompleted)
+		{
+			var con = connectTask.IsCompletedSuccessfully ? connectTask.Result : null;
+			if (con == null || !con.IsAlive)
+			{
+				_pool.TryRemove(new KeyValuePair<IPAddress, PoolEntry>(endpointInfo.DestinationAddress, entry));
+				con?.MarkFaulty();
+				return new ValueTask<IClientConnection?>(result: null);
+			}
+
+			return new ValueTask<IClientConnection?>(con);
+		}
 
 		return AwaitPooledConnectionAsync(connectTask, token);
 	}
 
 	private static async ValueTask<IClientConnection?> AwaitPooledConnectionAsync(Task<PipelinedClientConnection?> connectTask, CancellationToken token)
-		=> await connectTask.WaitAsync(token);
+	{
+		var con = await connectTask.WaitAsync(token);
+		return con != null && con.IsAlive ? con : null;
+	}
 
 	private void RemoveFromPool(PipelinedClientConnection connection)
 	{
-		lock (_pool)
+		if (_pool.TryGetValue(connection.DestinationAddress, out var entry)
+		    && entry.ConnectTask is { IsCompletedSuccessfully: true } connTask
+		    && ReferenceEquals(connTask.Result, connection))
 		{
-			if (_pool.TryGetValue(connection.DestinationAddress, out var connTask) && connTask.Result == connection)
-			{
-				_pool.Remove(connection.DestinationAddress);
-			}
+			_pool.TryRemove(new KeyValuePair<IPAddress, PoolEntry>(connection.DestinationAddress, entry));
 		}
 	}
 
 	public void Dispose()
 	{
-		lock (_pool)
+		foreach (var kvp in _pool)
 		{
-			foreach (var conTask in _pool.Values)
+			if (_pool.TryRemove(kvp) && kvp.Value.ConnectTask is { } conTask)
 			{
-				conTask.ContinueWith(c => c.Result?.MarkFaulty());
+				if (conTask.IsCompletedSuccessfully)
+				{
+					conTask.Result?.MarkFaulty();
+				}
+				else
+				{
+					_ = conTask.ContinueWith(static c => c.Result?.MarkFaulty(), TaskContinuationOptions.OnlyOnRanToCompletion);
+				}
 			}
-
-			_pool.Clear();
 		}
 	}
 
-	private class PipelinedClientConnection : IClientConnection, IValueTaskClientConnection
+	private sealed class PipelinedClientConnection : IClientConnection, IValueTaskClientConnection
 	{
+		private const int MaxPooledWaiters = 32;
+
+		private sealed class ReceiveWaiter : IValueTaskSource<DnsReceivedRawPackage?>
+		{
+			private ManualResetValueTaskSourceCore<DnsReceivedRawPackage?> _core;
+			private PipelinedClientConnection? _owner;
+			private DnsMessageIdentification? _identification;
+			private CancellationToken _token;
+			private CancellationTokenRegistration _ctr;
+			private int _state;
+
+			public ReceiveWaiter()
+			{
+				_core.RunContinuationsAsynchronously = true;
+			}
+
+			public short Version => _core.Version;
+
+			public bool IsCompleted => Volatile.Read(ref _state) != 0;
+
+			public void Prepare(PipelinedClientConnection owner, DnsMessageIdentification identification, CancellationToken token)
+			{
+				_owner = owner;
+				_identification = identification;
+				_token = token;
+				Volatile.Write(ref _state, 0);
+			}
+
+			public void SetRegistration(CancellationTokenRegistration ctr)
+			{
+				_ctr = ctr;
+			}
+
+			public bool TrySetResult(DnsReceivedRawPackage? package)
+			{
+				if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+					return false;
+
+				_core.SetResult(package);
+				return true;
+			}
+
+			public void Cancel()
+			{
+				var owner = _owner;
+				var id = _identification;
+				if (owner != null && id != null)
+				{
+					owner.RemoveCanceledWaiter(id, this);
+				}
+
+				if (Interlocked.CompareExchange(ref _state, 1, 0) == 0)
+				{
+					_core.SetException(new OperationCanceledException(_token));
+				}
+			}
+
+			public DnsReceivedRawPackage? GetResult(short token)
+			{
+				var owner = _owner;
+				try
+				{
+					return _core.GetResult(token);
+				}
+				finally
+				{
+					_ctr.Dispose();
+					_ctr = default;
+					_owner = null;
+					_identification = null;
+					_token = default;
+					_core.Reset();
+					owner?.ReturnWaiter(this);
+				}
+			}
+
+			public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+			public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+				=> _core.OnCompleted(continuation, state, token, flags);
+		}
+
+		private sealed class ReaderWakeSource : IValueTaskSource<bool>
+		{
+			private ManualResetValueTaskSourceCore<bool> _core;
+			private bool _waiting;
+			private bool _signaled;
+
+			public ReaderWakeSource()
+			{
+				_core.RunContinuationsAsynchronously = true;
+			}
+
+			public ValueTask<bool> WaitLocked()
+			{
+				if (_signaled)
+				{
+					_signaled = false;
+					return new ValueTask<bool>(true);
+				}
+
+				_core.Reset();
+				_waiting = true;
+				return new ValueTask<bool>(this, _core.Version);
+			}
+
+			public void SignalLocked(bool continueRunning = true)
+			{
+				if (_waiting)
+				{
+					_waiting = false;
+					_core.SetResult(continueRunning);
+				}
+				else if (continueRunning)
+				{
+					_signaled = true;
+				}
+			}
+
+			public bool GetResult(short token) => _core.GetResult(token);
+			public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+			public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+				=> _core.OnCompleted(continuation, state, token, flags);
+		}
+
 		private readonly PipelinedClientTransportBase _transport;
 		private readonly IPipelineableClientConnection _connection;
 		internal IPAddress DestinationAddress { get; }
 
-		private readonly Dictionary<DnsMessageIdentification, TaskCompletionSource<DnsReceivedRawPackage?>> _receivers = new();
-		private CancellationTokenSource _globalReceiveCts = new();
-
+		private readonly SemaphoreSlim _sendLock = new(1, 1);
+		private readonly Dictionary<DnsMessageIdentification, ReceiveWaiter> _receivers = new();
+		private List<(DnsMessageIdentification Id, DnsReceivedRawPackage Package)>? _unmatchedResponses;
+		private readonly ReaderWakeSource _wakeSource = new();
+		private readonly ConcurrentStack<ReceiveWaiter> _waiterPool = new();
+		private readonly CancellationTokenSource _receiveCts = new();
+		private readonly CancellationToken _receiveToken;
 		private readonly TaskIdleCompletionSource _idleTcs;
+		private int _waiterPoolCount;
+		private int _isDisposed;
 
 		public PipelinedClientConnection(PipelinedClientTransportBase transport, IPipelineableClientConnection connection, IPAddress destinationAddress)
 		{
 			_transport = transport;
 			_connection = connection;
 			DestinationAddress = destinationAddress;
-			_idleTcs = new TaskIdleCompletionSource(TimeSpan.FromMilliseconds(100));
-			_idleTcs.Task.ContinueWith((_) => { MarkFaulty(); });
+			_receiveToken = _receiveCts.Token;
+
+			var idleTimeout = transport.IdleTimeout > TimeSpan.Zero ? transport.IdleTimeout : TimeSpan.FromSeconds(10);
+			_idleTcs = new TaskIdleCompletionSource(idleTimeout);
+			_idleTcs.Task.ContinueWith(static (_, state) => ((PipelinedClientConnection) state!).MarkFaulty(), this, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+			_idleTcs.Start();
+
+			_ = Task.Run(ReceiveLoopAsync);
 		}
 
 		public IClientTransport Transport => _transport;
 
-		public bool IsAlive => _connection.IsAlive;
+		public bool IsAlive => Volatile.Read(ref _isDisposed) == 0 && _connection.IsAlive;
 
 		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
 			=> SendValueTaskAsync(package, token).AsTask();
 
 		public ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
 		{
-			lock (_connection)
-			{
-				_idleTcs.Pause();
-				if (_connection is IValueTaskClientConnection vtConn)
-					return vtConn.SendValueTaskAsync(package, token);
+			if (Volatile.Read(ref _isDisposed) != 0)
+				return new ValueTask<bool>(false);
 
-				return new ValueTask<bool>(_connection.SendAsync(package, token));
+			if (_sendLock.Wait(0))
+			{
+				ValueTask<bool> vt;
+				try
+				{
+					if (Volatile.Read(ref _isDisposed) != 0)
+					{
+						_sendLock.Release();
+						return new ValueTask<bool>(false);
+					}
+
+					_idleTcs.Pause();
+					vt = _connection is IValueTaskClientConnection vtConn
+						? vtConn.SendValueTaskAsync(package, token)
+						: new ValueTask<bool>(_connection.SendAsync(package, token));
+				}
+				catch
+				{
+					_sendLock.Release();
+					throw;
+				}
+
+				if (vt.IsCompleted)
+				{
+					_sendLock.Release();
+					return vt;
+				}
+
+				return AwaitSendReleaseLockAsync(vt);
+			}
+
+			return SendSlowAsync(package, token);
+		}
+
+		private async ValueTask<bool> AwaitSendReleaseLockAsync(ValueTask<bool> sendTask)
+		{
+			try
+			{
+				return await sendTask;
+			}
+			finally
+			{
+				_sendLock.Release();
 			}
 		}
 
-		private async Task ReceiveTaskProcInternal()
+		private async ValueTask<bool> SendSlowAsync(DnsRawPackage package, CancellationToken token)
 		{
-			var isDone = false;
+			await _sendLock.WaitAsync(token);
+			try
+			{
+				if (Volatile.Read(ref _isDisposed) != 0)
+					return false;
+
+				_idleTcs.Pause();
+				if (_connection is IValueTaskClientConnection vtConn)
+					return await vtConn.SendValueTaskAsync(package, token);
+
+				return await _connection.SendAsync(package, token);
+			}
+			finally
+			{
+				_sendLock.Release();
+			}
+		}
+
+		private ReceiveWaiter RentWaiter()
+		{
+			if (_waiterPool.TryPop(out var waiter))
+			{
+				Interlocked.Decrement(ref _waiterPoolCount);
+				return waiter;
+			}
+
+			return new ReceiveWaiter();
+		}
+
+		private void ReturnWaiter(ReceiveWaiter waiter)
+		{
+			if (Volatile.Read(ref _isDisposed) == 0 && Volatile.Read(ref _waiterPoolCount) < MaxPooledWaiters)
+			{
+				Interlocked.Increment(ref _waiterPoolCount);
+				_waiterPool.Push(waiter);
+			}
+		}
+
+		private async Task ReceiveLoopAsync()
+		{
 			var vtPipe = _connection as IValueTaskPipelineableClientConnection;
 
-			_idleTcs.Pause();
-
-			while (!isDone)
+			try
 			{
-				var package = vtPipe != null
-					? await vtPipe.ReceiveSingleValueTaskAsync(_globalReceiveCts.Token)
-					: await _connection.ReceiveAsync(_globalReceiveCts.Token);
-
-				if (package == null)
+				while (!_receiveToken.IsCancellationRequested)
 				{
+					bool shouldWait = false;
+					ValueTask<bool> wakeTask = default;
 					lock (_receivers)
 					{
-						foreach (var kvp in _receivers)
-						{
-							kvp.Value.TrySetResult(null);
-						}
+						if (Volatile.Read(ref _isDisposed) != 0)
+							break;
 
-						_receivers.Clear();
-						return;
+						if (_receivers.Count == 0)
+						{
+							shouldWait = true;
+							wakeTask = _wakeSource.WaitLocked();
+						}
 					}
-				}
-				else
-				{
+
+					if (shouldWait && !await wakeTask)
+						break;
+
+					var package = vtPipe != null
+						? await vtPipe.ReceiveSingleValueTaskAsync(_receiveToken)
+						: await _connection.ReceiveAsync(_receiveToken);
+
+					if (package == null)
+						break;
+
 					DnsMessageIdentification? packageId;
 					try
 					{
@@ -287,112 +519,178 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 					catch
 					{
 						package.ReturnPooledBuffer();
-						MarkFaulty();
-						lock (_receivers)
-						{
-							foreach (var kvp in _receivers)
-							{
-								kvp.Value.TrySetResult(null);
-							}
-
-							_receivers.Clear();
-						}
-						return;
+						break;
 					}
 
-					TaskCompletionSource<DnsReceivedRawPackage?>? tcs;
-
+					ReceiveWaiter? waiter = null;
+					bool buffered = false;
 					lock (_receivers)
 					{
-						_receivers.Remove(packageId, out tcs);
-
-						if (_receivers.Count == 0)
+						if (_receivers.Remove(packageId, out waiter))
 						{
-							isDone = true;
-							_idleTcs.Start();
+							if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+								_idleTcs.Start();
+						}
+						else if (Volatile.Read(ref _isDisposed) == 0)
+						{
+							_unmatchedResponses ??= new List<(DnsMessageIdentification, DnsReceivedRawPackage)>(4);
+							if (_unmatchedResponses.Count < 64)
+							{
+								_unmatchedResponses.Add((packageId, package));
+								buffered = true;
+							}
 						}
 					}
 
-					if (tcs == null || !tcs.TrySetResult(package))
+					if (waiter != null)
+					{
+						if (!waiter.TrySetResult(package))
+							package.ReturnPooledBuffer();
+					}
+					else if (!buffered)
 					{
 						package.ReturnPooledBuffer();
 					}
 				}
 			}
+			catch
+			{
+				// Connection failure or shutdown
+			}
+			finally
+			{
+				MarkFaulty();
+			}
+		}
+
+		private DnsReceivedRawPackage? TryTakeUnmatchedLocked(DnsMessageIdentification identification)
+		{
+			var list = _unmatchedResponses;
+			if (list == null || list.Count == 0)
+				return null;
+
+			for (int i = 0; i < list.Count; i++)
+			{
+				if (list[i].Id.Equals(identification))
+				{
+					var pkg = list[i].Package;
+					list.RemoveAt(i);
+					return pkg;
+				}
+			}
+
+			return null;
 		}
 
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(DnsMessageIdentification identification, CancellationToken token = default)
-		{
-			var tcs = RegisterReceiver(identification);
-
-			if (token.CanBeCanceled)
-				token.Register(CancelReceiveAsync, Tuple.Create(identification, tcs));
-
-			return tcs.Task;
-		}
+			=> ReceiveValueTaskAsync(identification, token).AsTask();
 
 		public ValueTask<DnsReceivedRawPackage?> ReceiveValueTaskAsync(DnsMessageIdentification identification, CancellationToken token = default)
 		{
-			var tcs = RegisterReceiver(identification);
-
-			if (!token.CanBeCanceled)
-				return new ValueTask<DnsReceivedRawPackage?>(tcs.Task);
-
-			return AwaitReceiveWithCancellationAsync(identification, tcs, token);
-		}
-
-		private TaskCompletionSource<DnsReceivedRawPackage?> RegisterReceiver(DnsMessageIdentification identification)
-		{
-			var tcs = new TaskCompletionSource<DnsReceivedRawPackage?>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-			var startReceiver = false;
-
-			lock (_receivers)
+			if (token.IsCancellationRequested)
 			{
-				_idleTcs.Pause();
-				_receivers.Add(identification, tcs);
-
-				if (_receivers.Count == 1)
+				lock (_receivers)
 				{
-					_globalReceiveCts = new CancellationTokenSource();
-					startReceiver = true;
+					TryTakeUnmatchedLocked(identification)?.ReturnPooledBuffer();
+					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+						_idleTcs.Start();
 				}
+				return ValueTask.FromCanceled<DnsReceivedRawPackage?>(token);
 			}
 
-			if (startReceiver)
-				Task.Run(ReceiveTaskProcInternal).ConfigureAwait(false);
+			lock (_receivers)
+			{
+				var early = TryTakeUnmatchedLocked(identification);
+				if (early != null)
+				{
+					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+						_idleTcs.Start();
+					return new ValueTask<DnsReceivedRawPackage?>(early);
+				}
 
-			return tcs;
-		}
+				if (Volatile.Read(ref _isDisposed) != 0)
+					return new ValueTask<DnsReceivedRawPackage?>(result: null);
+			}
 
-		private async ValueTask<DnsReceivedRawPackage?> AwaitReceiveWithCancellationAsync(DnsMessageIdentification identification, TaskCompletionSource<DnsReceivedRawPackage?> tcs, CancellationToken token)
-		{
-			using var _ = token.Register(CancelReceiveAsync, Tuple.Create(identification, tcs));
-			return await tcs.Task;
-		}
+			var waiter = RentWaiter();
+			waiter.Prepare(this, identification, token);
 
-		private void CancelReceiveAsync(object? state, CancellationToken token)
-		{
-			var casted = (Tuple<DnsMessageIdentification, TaskCompletionSource<DnsReceivedRawPackage?>>) state!;
+			CancellationTokenRegistration ctr = token.CanBeCanceled
+				? token.Register(static state => ((ReceiveWaiter) state!).Cancel(), waiter)
+				: default;
 
-			TaskCompletionSource<DnsReceivedRawPackage?>? tcs;
+			DnsReceivedRawPackage? lateEarly = null;
+			bool disposed = false;
 
 			lock (_receivers)
 			{
-				// Remove the from _receivers list, but ensure that there is no collision of the identifier
-				if (_receivers.TryGetValue(casted.Item1, out tcs))
+				lateEarly = TryTakeUnmatchedLocked(identification);
+				if (lateEarly != null)
 				{
-					if (tcs == casted.Item2)
+					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+						_idleTcs.Start();
+				}
+				else if (Volatile.Read(ref _isDisposed) != 0)
+				{
+					disposed = true;
+				}
+				else if (waiter.IsCompleted || token.IsCancellationRequested)
+				{
+					if (_receivers.Count == 0)
+						_idleTcs.Start();
+					ctr.Dispose();
+					return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
+				}
+				else
+				{
+					waiter.SetRegistration(ctr);
+					_idleTcs.Pause();
+					try
 					{
-						_receivers.Remove(casted.Item1, out tcs);
+						_receivers.Add(identification, waiter);
 					}
-				}
+					catch
+					{
+						ctr.Dispose();
+						waiter.SetRegistration(default);
+						if (_receivers.Count == 0)
+							_idleTcs.Start();
+						throw;
+					}
 
-				if (_receivers.Count == 0)
-					_globalReceiveCts.Cancel();
+					if (_receivers.Count == 1)
+						_wakeSource.SignalLocked(continueRunning: true);
+				}
 			}
 
-			tcs?.TrySetCanceled();
+			if (lateEarly != null)
+			{
+				ctr.Dispose();
+				if (!waiter.TrySetResult(lateEarly))
+					lateEarly.ReturnPooledBuffer();
+				return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
+			}
+
+			if (disposed)
+			{
+				ctr.Dispose();
+				waiter.TrySetResult(null);
+			}
+
+			return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
+		}
+
+		private void RemoveCanceledWaiter(DnsMessageIdentification identification, ReceiveWaiter expectedWaiter)
+		{
+			lock (_receivers)
+			{
+				if (_receivers.TryGetValue(identification, out var current) && ReferenceEquals(current, expectedWaiter))
+				{
+					_receivers.Remove(identification);
+					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+						_idleTcs.Start();
+				}
+			}
 		}
 
 		public void RestartIdleTimeout(TimeSpan? timeout)
@@ -400,19 +698,61 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 			if (!timeout.HasValue)
 				return;
 
-			_idleTcs.SetIdleTimeout(TimeSpan.Zero);
+			_idleTcs.SetIdleTimeout(timeout.Value > TimeSpan.Zero ? timeout.Value : TimeSpan.Zero);
 
 			_connection.RestartIdleTimeout(timeout);
 		}
 
-		public bool IsFaulty => _connection.IsFaulty;
+		public bool IsFaulty => Volatile.Read(ref _isDisposed) != 0 || _connection.IsFaulty;
 
 		public void MarkFaulty()
 		{
+			if (Interlocked.Exchange(ref _isDisposed, 1) != 0)
+				return;
+
 			_transport.RemoveFromPool(this);
+			_receiveCts.Cancel();
 			_connection.MarkFaulty();
 			_idleTcs.TryDispose();
 			_connection.TryDispose();
+
+			ReceiveWaiter[]? pending = null;
+			List<(DnsMessageIdentification Id, DnsReceivedRawPackage Package)>? unmatched = null;
+			lock (_receivers)
+			{
+				_wakeSource.SignalLocked(continueRunning: false);
+
+				if (_receivers.Count > 0)
+				{
+					pending = new ReceiveWaiter[_receivers.Count];
+					int i = 0;
+					foreach (var waiter in _receivers.Values)
+						pending[i++] = waiter;
+					_receivers.Clear();
+				}
+
+				if (_unmatchedResponses is { Count: > 0 })
+				{
+					unmatched = _unmatchedResponses;
+					_unmatchedResponses = null;
+				}
+			}
+
+			if (unmatched != null)
+			{
+				for (int i = 0; i < unmatched.Count; i++)
+				{
+					unmatched[i].Package.ReturnPooledBuffer();
+				}
+			}
+
+			if (pending != null)
+			{
+				for (int i = 0; i < pending.Length; i++)
+				{
+					pending[i].TrySetResult(null);
+				}
+			}
 		}
 
 		public void Dispose()

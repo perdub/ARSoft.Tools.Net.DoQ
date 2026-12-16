@@ -49,6 +49,7 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 	{
 		var client = new TcpClient(endpointInfo.DestinationAddress.AddressFamily)
 		{
+			NoDelay = true,
 			ReceiveTimeout = queryTimeout,
 			SendTimeout = queryTimeout
 		};
@@ -155,7 +156,7 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 
 			while (readBytes < buffer.Length)
 			{
-				if (token.IsCancellationRequested || !_client.IsConnected())
+				if (token.IsCancellationRequested)
 					return false;
 
 				try

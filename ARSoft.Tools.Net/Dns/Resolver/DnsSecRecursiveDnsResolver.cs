@@ -33,7 +33,28 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	private class ResolveContext
 	{
 		public int QueryCount;
-		public readonly ResolveLoopProtector LoopProtector = new();
+		public readonly ResolveLoopProtector LoopProtector;
+
+		public ResolveContext()
+		{
+			LoopProtector = new ResolveLoopProtector();
+		}
+
+		private ResolveContext(int queryCount, ResolveLoopProtector loopProtector)
+		{
+			QueryCount = queryCount;
+			LoopProtector = loopProtector;
+		}
+
+		public ResolveContext Fork()
+			=> new ResolveContext(Volatile.Read(ref QueryCount), new ResolveLoopProtector(LoopProtector));
+
+		public void AbsorbQueryCount(ResolveContext branchA, ResolveContext branchB, int baseCount)
+		{
+			int deltaA = Math.Max(0, branchA.QueryCount - baseCount);
+			int deltaB = Math.Max(0, branchB.QueryCount - baseCount);
+			QueryCount += deltaA + deltaB;
+		}
 	}
 
 	private static readonly DnsQueryOptions _dnsSecQueryOptions = new()
@@ -46,7 +67,10 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	private DnsCache _cache = new();
 	private readonly DnsSecValidator<ResolveContext> _validator;
 	private NameserverCache _nameserverCache = new();
-	private readonly IClientTransport[] _transports = { new TcpClientTransport(), new UdpClientTransport() };
+	private readonly IClientTransport[] _transports = { new UdpClientTransport(), new TcpClientTransport() };
+	private readonly ResolverServerTracker _serverTracker = new();
+	private readonly DnsClient _client;
+	private readonly bool _hasLoopbackIPv6Hint;
 
 	private readonly IResolverHintStore _resolverHintStore;
 
@@ -57,6 +81,8 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	public DnsSecRecursiveDnsResolver(IResolverHintStore? resolverHintStore = null)
 	{
 		_resolverHintStore = resolverHintStore ?? new StaticResolverHintStore();
+		_hasLoopbackIPv6Hint = ResolverServerTracker.HasLoopbackIPv6Hint(_resolverHintStore);
+		_client = new DnsClient(_transports, 2000);
 		_validator = new DnsSecValidator<ResolveContext>(this, _resolverHintStore);
 		IsResponseValidationEnabled = true;
 		QueryTimeout = 2000;
@@ -93,6 +119,7 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	{
 		_cache = new DnsCache();
 		_nameserverCache = new NameserverCache();
+		_serverTracker.Clear();
 	}
 
 	/// <summary>
@@ -160,60 +187,65 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	{
 		for (; resolveContext.QueryCount <= MaximumReferralCount; resolveContext.QueryCount++)
 		{
-			DnsMessage? msg;
-			using (var client = new DnsClient(GetBestNameservers(recordType == RecordType.Ds ? name.GetParentName() : name), _transports, false, QueryTimeout)
-			{
-				IsResponseValidationEnabled = IsResponseValidationEnabled,
-				Is0x20ValidationEnabled = Is0x20ValidationEnabled
-			})
-			{
-				msg = await client.ResolveAsync(name, recordType, recordClass, _dnsSecQueryOptions, token);
-			}
+			var servers = _serverTracker.GetBestNameservers(_nameserverCache, _resolverHintStore, recordType == RecordType.Ds ? name.GetParentName() : name);
+			DnsMessage? msg = await _client.ResolveToServersValueTaskAsync(
+				name,
+				recordType,
+				recordClass,
+				_dnsSecQueryOptions,
+				servers,
+				QueryTimeout,
+				IsResponseValidationEnabled,
+				Is0x20ValidationEnabled,
+				_serverTracker.MetricCallback,
+				token);
 
 			if ((msg != null) && ((msg.ReturnCode == ReturnCode.NoError) || (msg.ReturnCode == ReturnCode.NxDomain)))
 			{
 				if (msg.IsAuthoritiveAnswer)
 					return msg;
 
-				List<NsRecord> referralRecords = msg.AuthorityRecords
-					.Where(x =>
-						(x.RecordType == RecordType.Ns)
-						&& (name.Equals(x.Name) || name.IsSubDomainOf(x.Name)))
-					.OfType<NsRecord>()
-					.ToList();
+				var referralRecords = ResolverServerTracker.CollectMatchingReferrals(msg, name, out bool hasSingleZone, out DomainName? zone);
 
-				if (referralRecords.Count > 0)
+				if (referralRecords != null && hasSingleZone)
 				{
-					if (referralRecords.GroupBy(x => x.Name).Count() == 1)
+					int glueCount = ResolverServerTracker.TryAddGlueFromAdditional(msg, referralRecords, zone!, _nameserverCache);
+					if (glueCount > 0)
 					{
-						var newServers = referralRecords.Join(msg.AdditionalRecords.OfType<AddressRecordBase>(), x => x.NameServer, x => x.Name, (x, y) => new { y.Address, TimeToLive = Math.Min(x.TimeToLive, y.TimeToLive) }).ToList();
+						continue;
+					}
 
-						if (newServers.Count > 0)
+					bool resolvedGlue = false;
+					for (int i = 0; i < referralRecords.Count; i++)
+					{
+						var referral = referralRecords[i];
+						try
 						{
-							var zone = referralRecords.First().Name;
-
-							foreach (var newServer in newServers)
-							{
-								_nameserverCache.Add(zone, newServer.Address, newServer.TimeToLive);
-							}
-
-							continue;
-						}
-						else
-						{
-							NsRecord firstReferal = referralRecords.First();
-
-							var newLookedUpServers = await ResolveHostWithTtlAsync(firstReferal.NameServer, resolveContext, token);
-
-							foreach (var newServer in newLookedUpServers)
-							{
-								_nameserverCache.Add(firstReferal.Name, newServer.Item1, Math.Min(firstReferal.TimeToLive, newServer.Item2));
-							}
-
+							var newLookedUpServers = await ResolveHostWithTtlAsync(referral.NameServer, resolveContext, token);
 							if (newLookedUpServers.Count > 0)
-								continue;
+							{
+								for (int j = 0; j < newLookedUpServers.Count; j++)
+								{
+									var (addr, ttl) = newLookedUpServers[j];
+									_nameserverCache.Add(referral.Name, addr, Math.Min(referral.TimeToLive, ttl));
+								}
+
+								resolvedGlue = true;
+								break;
+							}
+						}
+						catch (OperationCanceledException) when (token.IsCancellationRequested)
+						{
+							throw;
+						}
+						catch
+						{
+							// Try next referral nameserver
 						}
 					}
+
+					if (resolvedGlue)
+						continue;
 				}
 
 				// Response of best known server is not authoritive and has no referrals --> No chance to get a result
@@ -237,7 +269,7 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 
 			if (_cache.TryGetRecords(name, RecordType.CName, recordClass, out DnsCacheRecordList<CNameRecord>? cachedCNames))
 			{
-				var canonicalName = cachedCNames!.First().CanonicalName;
+				var canonicalName = cachedCNames![0].CanonicalName;
 				var cNameResult = await ResolveAsyncInternal<T>(canonicalName, recordType, recordClass, resolveContext, token);
 				return new DnsSecResult<T>(cNameResult.Records, cachedCNames!.ValidationResult == cNameResult.ValidationResult ? cachedCNames.ValidationResult : DnsSecValidationResult.Unsigned);
 			}
@@ -245,28 +277,32 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 			var msg = await ResolveMessageAsync(name, recordType, recordClass, resolveContext, token);
 
 			// check for cname
-			var cNameRecords = msg?.AnswerRecords.Where(x => (x.RecordType == RecordType.CName) && (x.RecordClass == recordClass) && x.Name.Equals(name)).ToList();
-			if (cNameRecords?.Count > 0)
+			int cNameMinTtl = 0;
+			var cNameRecords = msg != null
+				? ResolverServerTracker.CollectMatchingAnswerRecords(msg, name, RecordType.CName, recordClass, out cNameMinTtl)
+				: null;
+
+			if (msg != null && cNameRecords != null)
 			{
-				var cNameValidationResult = await _validator.ValidateAsync(name, RecordType.CName, recordClass, msg!, cNameRecords, resolveContext, token);
+				var cNameValidationResult = await _validator.ValidateAsync(name, RecordType.CName, recordClass, msg, cNameRecords, resolveContext, token);
 				if ((cNameValidationResult == DnsSecValidationResult.Bogus) || (cNameValidationResult == DnsSecValidationResult.Indeterminate))
 					throw new DnsSecValidationException("CNAME record could not be validated");
 
-				_cache.Add(name, RecordType.CName, recordClass, cNameRecords, cNameValidationResult, cNameRecords.Min(x => x.TimeToLive));
+				_cache.Add(name, RecordType.CName, recordClass, cNameRecords, cNameValidationResult, cNameMinTtl);
 
-				var canonicalName = ((CNameRecord) cNameRecords.First()).CanonicalName;
+				var canonicalName = ((CNameRecord) cNameRecords[0]).CanonicalName;
 
-				var matchingAdditionalRecords = msg?.AnswerRecords.Where(x => (x.RecordType == recordType) && (x.RecordClass == recordClass) && x.Name.Equals(canonicalName)).ToList();
-				if (matchingAdditionalRecords?.Count > 0)
+				var matchingAdditionalRecords = ResolverServerTracker.CollectMatchingAnswerRecords(msg, canonicalName, recordType, recordClass, out int additionalMinTtl);
+				if (matchingAdditionalRecords != null)
 				{
-					var matchingValidationResult = await _validator.ValidateAsync(canonicalName, recordType, recordClass, msg!, matchingAdditionalRecords, resolveContext, token);
+					var matchingValidationResult = await _validator.ValidateAsync(canonicalName, recordType, recordClass, msg, matchingAdditionalRecords, resolveContext, token);
 					if ((matchingValidationResult == DnsSecValidationResult.Bogus) || (matchingValidationResult == DnsSecValidationResult.Indeterminate))
 						throw new DnsSecValidationException("CNAME matching records could not be validated");
 
 					var validationResult = cNameValidationResult == matchingValidationResult ? cNameValidationResult : DnsSecValidationResult.Unsigned;
-					_cache.Add(canonicalName, recordType, recordClass, matchingAdditionalRecords, validationResult, matchingAdditionalRecords.Min(x => x.TimeToLive));
+					_cache.Add(canonicalName, recordType, recordClass, matchingAdditionalRecords, validationResult, additionalMinTtl);
 
-					return new DnsSecResult<T>(matchingAdditionalRecords.OfType<T>().ToList(), validationResult);
+					return new DnsSecResult<T>(ResolverServerTracker.CopyTypedRecords<T>(matchingAdditionalRecords), validationResult);
 				}
 
 				var cNameResults = await ResolveAsyncInternal<T>(canonicalName, recordType, recordClass, resolveContext, token);
@@ -274,32 +310,30 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 			}
 
 			// check for "normal" answer
-			var answerRecords = msg?.AnswerRecords.Where(x => (x.RecordType == recordType) && (x.RecordClass == recordClass) && x.Name.Equals(name)).ToList();
-			if (answerRecords?.Count > 0)
+			int answerMinTtl = 0;
+			var answerRecords = msg != null
+				? ResolverServerTracker.CollectMatchingAnswerRecords(msg, name, recordType, recordClass, out answerMinTtl)
+				: null;
+			if (msg != null && answerRecords != null)
 			{
-				var validationResult = await _validator.ValidateAsync(name, recordType, recordClass, msg!, answerRecords, resolveContext, token);
+				var validationResult = await _validator.ValidateAsync(name, recordType, recordClass, msg, answerRecords, resolveContext, token);
 				if ((validationResult == DnsSecValidationResult.Bogus) || (validationResult == DnsSecValidationResult.Indeterminate))
 					throw new DnsSecValidationException("Response records could not be validated");
 
-				_cache.Add(name, recordType, recordClass, answerRecords, validationResult, answerRecords.Min(x => x.TimeToLive));
-				return new DnsSecResult<T>(answerRecords.OfType<T>().ToList(), validationResult);
+				_cache.Add(name, recordType, recordClass, answerRecords, validationResult, answerMinTtl);
+				return new DnsSecResult<T>(ResolverServerTracker.CopyTypedRecords<T>(answerRecords), validationResult);
 			}
 
 			// check for negative answer
-			var soaRecord = msg?.AuthorityRecords
-				.Where(x =>
-					(x.RecordType == RecordType.Soa)
-					&& (name.Equals(x.Name) || name.IsSubDomainOf(x.Name)))
-				.OfType<SoaRecord>()
-				.FirstOrDefault();
+			var soaRecord = ResolverServerTracker.FindAuthoritySoa(msg, name);
 
 			if (soaRecord != null)
 			{
-				var validationResult = await _validator.ValidateAsync(name, recordType, recordClass, msg!, answerRecords ?? new List<DnsRecordBase>(), resolveContext, token);
+				var validationResult = await _validator.ValidateAsync(name, recordType, recordClass, msg!, new List<DnsRecordBase>(), resolveContext, token);
 				if ((validationResult == DnsSecValidationResult.Bogus) || (validationResult == DnsSecValidationResult.Indeterminate))
 					throw new DnsSecValidationException("Negative answer could not be validated");
 
-				_cache.Add(name, recordType, recordClass, new List<DnsRecordBase>(), validationResult, soaRecord.NegativeCachingTTL);
+				_cache.Add(name, recordType, recordClass, Array.Empty<DnsRecordBase>(), validationResult, soaRecord.NegativeCachingTTL);
 				return new DnsSecResult<T>(new List<T>(), validationResult);
 			}
 
@@ -309,63 +343,64 @@ public class DnsSecRecursiveDnsResolver : IDnsSecResolver, IInternalDnsSecResolv
 	}
 
 
-	private async Task<List<Tuple<IPAddress, int>>> ResolveHostWithTtlAsync(DomainName name, ResolveContext resolveContext, CancellationToken token)
+	private async Task<List<(IPAddress Address, int TimeToLive)>> ResolveHostWithTtlAsync(DomainName name, ResolveContext resolveContext, CancellationToken token)
 	{
-		var result = new List<Tuple<IPAddress, int>>();
+		var result = new List<(IPAddress Address, int TimeToLive)>(4);
 
-		var aaaaRecords = await ResolveAsyncInternal<AaaaRecord>(name, RecordType.Aaaa, RecordClass.INet, resolveContext, token);
-		result.AddRange(aaaaRecords.Records.Select(x => new Tuple<IPAddress, int>(x.Address, x.TimeToLive)));
+		if (DnsClientBase.HasGlobalIPv6 || _hasLoopbackIPv6Hint)
+		{
+			int baseCount = resolveContext.QueryCount;
+			var aContext = resolveContext.Fork();
+			var aaaaContext = resolveContext.Fork();
+			var aTask = ResolveHostRecordsSafeAsync<ARecord>(name, RecordType.A, aContext, token);
+			var aaaaTask = ResolveHostRecordsSafeAsync<AaaaRecord>(name, RecordType.Aaaa, aaaaContext, token);
 
-		var aRecords = await ResolveAsyncInternal<ARecord>(name, RecordType.A, RecordClass.INet, resolveContext, token);
-		result.AddRange(aRecords.Records.Select(x => new Tuple<IPAddress, int>(x.Address, x.TimeToLive)));
+			await Task.WhenAll(aTask, aaaaTask);
+			resolveContext.AbsorbQueryCount(aContext, aaaaContext, baseCount);
+
+			var aaaaRecords = aaaaTask.Result;
+			if (aaaaRecords != null)
+			{
+				for (int i = 0; i < aaaaRecords.Count; i++)
+					result.Add((aaaaRecords[i].Address, aaaaRecords[i].TimeToLive));
+			}
+
+			var aRecords = aTask.Result;
+			if (aRecords != null)
+			{
+				for (int i = 0; i < aRecords.Count; i++)
+					result.Add((aRecords[i].Address, aRecords[i].TimeToLive));
+			}
+		}
+		else
+		{
+			var aRecords = await ResolveHostRecordsSafeAsync<ARecord>(name, RecordType.A, resolveContext, token);
+			if (aRecords != null)
+			{
+				for (int i = 0; i < aRecords.Count; i++)
+					result.Add((aRecords[i].Address, aRecords[i].TimeToLive));
+			}
+		}
 
 		return result;
 	}
 
-	private IEnumerable<IPAddress> GetBestNameservers(DomainName name)
+	private async Task<List<TRecord>?> ResolveHostRecordsSafeAsync<TRecord>(DomainName name, RecordType recordType, ResolveContext resolveContext, CancellationToken token)
+		where TRecord : DnsRecordBase
 	{
-		while (name.LabelCount > 0)
+		try
 		{
-			if (_nameserverCache.TryGetAddresses(name, out var cachedAddresses))
-			{
-				return ShufflePreferIPv6(cachedAddresses!);
-			}
-
-			name = name.GetParentName();
+			var res = await ResolveAsyncInternal<TRecord>(name, recordType, RecordClass.INet, resolveContext, token);
+			return res.Records;
 		}
-
-		return ShufflePreferIPv6(_resolverHintStore.RootServers);
-	}
-
-	private static List<IPAddress> ShufflePreferIPv6(IReadOnlyCollection<IPAddress> addresses)
-	{
-		var result = new List<IPAddress>(addresses.Count);
-		int v6Count = 0;
-		foreach (var addr in addresses)
+		catch (OperationCanceledException) when (token.IsCancellationRequested)
 		{
-			if (addr.AddressFamily == AddressFamily.InterNetworkV6)
-			{
-				result.Insert(v6Count++, addr);
-			}
-			else
-			{
-				result.Add(addr);
-			}
+			throw;
 		}
-
-		var rnd = Random.Shared;
-		for (int i = v6Count - 1; i > 0; i--)
+		catch
 		{
-			int j = rnd.Next(i + 1);
-			(result[i], result[j]) = (result[j], result[i]);
+			return null;
 		}
-		for (int i = result.Count - 1; i > v6Count; i--)
-		{
-			int j = rnd.Next(v6Count, i + 1);
-			(result[i], result[j]) = (result[j], result[i]);
-		}
-
-		return result;
 	}
 
 	Task<DnsMessage?> IInternalDnsSecResolver<ResolveContext>.ResolveMessageAsync(DomainName name, RecordType recordType, RecordClass recordClass, ResolveContext resolveContext, CancellationToken token)

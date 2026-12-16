@@ -20,7 +20,17 @@ namespace ARSoft.Tools.Net.Dns;
 
 internal class ResolveLoopProtector
 {
-	private readonly HashSet<DnsQuestion> _chain = new();
+	private readonly HashSet<DnsQuestion> _chain;
+
+	public ResolveLoopProtector()
+	{
+		_chain = new HashSet<DnsQuestion>();
+	}
+
+	public ResolveLoopProtector(ResolveLoopProtector source)
+	{
+		_chain = new HashSet<DnsQuestion>(source._chain);
+	}
 
 	public Scope AddOrThrow(DomainName name, RecordType recordType, RecordClass recordClass)
 	{

@@ -28,6 +28,8 @@ namespace ARSoft.Tools.Net.Dns;
 public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 {
 	private static readonly IPEndPoint _emptyEndPoint = new(IPAddress.None, 0);
+	private static readonly MediaTypeHeaderValue _dnsMessageMediaType = new("application/dns-message");
+	private static readonly MediaTypeWithQualityHeaderValue _dnsMessageAcceptHeader = new("application/dns-message");
 	private readonly HttpClient _client;
 	private readonly Uri _uri;
 
@@ -42,7 +44,7 @@ public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 		};
 
 		_client.DefaultRequestHeaders.Accept.Clear();
-		_client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
+		_client.DefaultRequestHeaders.Accept.Add(_dnsMessageAcceptHeader);
 	}
 
 	public void Dispose()
@@ -50,7 +52,7 @@ public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 		_client.TryDispose();
 	}
 
-	public ushort MaximumAllowedQuerySize => 512;
+	public ushort MaximumAllowedQuerySize => ushort.MaxValue;
 
 	public bool SupportsReliableTransfer => true;
 
@@ -104,7 +106,7 @@ public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 			var seg = package.ToArraySegment(false);
 			var contentLen = Math.Min(package.Length, seg.Count);
 			using var content = new ByteArrayContent(seg.Array!, seg.Offset, contentLen);
-			content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
+			content.Headers.ContentType = _dnsMessageMediaType;
 
 			using var response = await _client.PostAsync(_uri, content, token);
 
