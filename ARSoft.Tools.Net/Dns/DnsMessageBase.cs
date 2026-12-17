@@ -46,33 +46,17 @@ namespace ARSoft.Tools.Net.Dns
 		[ThreadStatic]
 		private static Dictionary<DomainName, ushort>? _compressionDictionary;
 
-		[ThreadStatic]
-		private static ushort[]? _transactionIdBuffer;
-
-		[ThreadStatic]
-		private static int _transactionIdBufferIndex;
+		private static int _txCounter = RandomNumberGenerator.GetInt32(0, 65536);
+		private static readonly int _txSalt = RandomNumberGenerator.GetInt32(0, 65536);
 
 		internal static ushort NextTransactionId()
 		{
-			var buffer = _transactionIdBuffer;
-			int index = _transactionIdBufferIndex;
-
 			while (true)
 			{
-				if (buffer == null || index >= buffer.Length)
-				{
-					buffer ??= new ushort[64];
-					_transactionIdBuffer = buffer;
-					RandomNumberGenerator.Fill(MemoryMarshal.AsBytes(buffer.AsSpan()));
-					index = 0;
-				}
-
-				ushort id = buffer[index++];
+				uint seq = (uint) Interlocked.Increment(ref _txCounter);
+				ushort id = (ushort) (unchecked(seq * 40503u) ^ (uint) _txSalt);
 				if (id != 0)
-				{
-					_transactionIdBufferIndex = index;
 					return id;
-				}
 			}
 		}
 

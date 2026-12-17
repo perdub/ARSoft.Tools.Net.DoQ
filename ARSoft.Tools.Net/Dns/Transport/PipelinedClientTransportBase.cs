@@ -621,6 +621,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 
 			DnsReceivedRawPackage? lateEarly = null;
 			bool disposed = false;
+			bool duplicateId = false;
 
 			lock (_receivers)
 			{
@@ -641,23 +642,16 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 					ctr.Dispose();
 					return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
 				}
+				else if (!_receivers.TryAdd(identification, waiter))
+				{
+					duplicateId = true;
+					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
+						_idleTcs.Start();
+				}
 				else
 				{
 					waiter.SetRegistration(ctr);
 					_idleTcs.Pause();
-					try
-					{
-						_receivers.Add(identification, waiter);
-					}
-					catch
-					{
-						ctr.Dispose();
-						waiter.SetRegistration(default);
-						if (_receivers.Count == 0)
-							_idleTcs.Start();
-						throw;
-					}
-
 					if (_receivers.Count == 1)
 						_wakeSource.SignalLocked(continueRunning: true);
 				}
@@ -671,7 +665,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
 			}
 
-			if (disposed)
+			if (disposed || duplicateId)
 			{
 				ctr.Dispose();
 				waiter.TrySetResult(null);
