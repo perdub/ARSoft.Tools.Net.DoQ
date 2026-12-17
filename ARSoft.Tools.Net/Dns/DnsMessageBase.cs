@@ -1046,7 +1046,7 @@ namespace ARSoft.Tools.Net.Dns
 
 					string label = currentByte == 0
 						? String.Empty
-						: Encoding.ASCII.GetString(resultData.Slice(currentPosition, currentByte));
+						: DomainName.LabelPool.GetOrAdd(resultData.Slice(currentPosition, currentByte), Encoding.ASCII);
 					currentPosition += currentByte;
 					if (overflowLabels == null && labelCount < 8)
 						inlineLabels[labelCount++] = label;

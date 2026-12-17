@@ -58,28 +58,39 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 		{
 			if (!await client.TryConnectAsync(endpointInfo.DestinationAddress, _port, queryTimeout, token))
 			{
+				client.TryDispose();
 				return null;
 			}
 
 			var stream = await GetStreamAsync(client, token);
+			if (stream == null)
+			{
+				client.TryDispose();
+				return null;
+			}
 
-			return stream == null ? null : new TcpClientConnection(this, (IPEndPoint) client.Client.RemoteEndPoint!, (IPEndPoint) client.Client.LocalEndPoint!, client, stream);
+			return new TcpClientConnection(this, (IPEndPoint) client.Client.RemoteEndPoint!, (IPEndPoint) client.Client.LocalEndPoint!, client, stream);
 		}
 		catch
 		{
+			client.TryDispose();
 			return null;
 		}
 	}
 
 	private class TcpClientConnection : IPipelineableClientConnection, IValueTaskPipelineableClientConnection
 	{
+		private const int ReadBufferSize = 8192;
+
 		private readonly TcpClientTransportBase<TTransport> _transport;
 
 		private readonly IPEndPoint _destinationEndPoint;
 		private readonly IPEndPoint _localEndPoint;
 		private readonly TcpClient _client;
 		private readonly Stream _stream;
-		private readonly byte[] _lengthBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
+		private readonly byte[] _readBuffer = new byte[ReadBufferSize];
+		private int _readOffset;
+		private int _readAvailable;
 
 		public TcpClientConnection(TcpClientTransportBase<TTransport> transport, IPEndPoint destinationEndPoint, IPEndPoint localEndPoint, TcpClient client, Stream stream)
 		{
@@ -115,28 +126,68 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 		public Task<DnsReceivedRawPackage?> ReceiveAsync(CancellationToken token = new())
 			=> ReceiveSingleValueTaskAsync(token).AsTask();
 
-		public async ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token = default)
+		public ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token = default)
+		{
+			if (_readAvailable >= DnsRawPackage.LENGTH_HEADER_LENGTH)
+			{
+				int fastLength = BinaryPrimitives.ReadUInt16BigEndian(_readBuffer.AsSpan(_readOffset, DnsRawPackage.LENGTH_HEADER_LENGTH));
+				if (_readAvailable >= DnsRawPackage.LENGTH_HEADER_LENGTH + fastLength)
+				{
+					_readOffset += DnsRawPackage.LENGTH_HEADER_LENGTH;
+					_readAvailable -= DnsRawPackage.LENGTH_HEADER_LENGTH;
+
+					var fastBuffer = ArrayPool<byte>.Shared.Rent(fastLength + DnsRawPackage.LENGTH_HEADER_LENGTH);
+					BinaryPrimitives.WriteUInt16BigEndian(fastBuffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) fastLength);
+					if (fastLength > 0)
+					{
+						_readBuffer.AsSpan(_readOffset, fastLength).CopyTo(fastBuffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, fastLength));
+						_readOffset += fastLength;
+						_readAvailable -= fastLength;
+					}
+
+					return new ValueTask<DnsReceivedRawPackage?>(
+						new DnsReceivedRawPackage(fastBuffer, fastLength, _destinationEndPoint, _localEndPoint, isPooled: true));
+				}
+			}
+
+			return ReceiveSingleSlowValueTaskAsync(token);
+		}
+
+		private async ValueTask<DnsReceivedRawPackage?> ReceiveSingleSlowValueTaskAsync(CancellationToken token)
 		{
 			byte[]? buffer = null;
 
 			try
 			{
-				if (!await TryReadAsync(_lengthBuffer.AsMemory(), token))
+				if (!await EnsureBufferedBytesAsync(DnsRawPackage.LENGTH_HEADER_LENGTH, token))
 				{
 					MarkFaulty();
 					return null;
 				}
 
-				int length = BinaryPrimitives.ReadUInt16BigEndian(_lengthBuffer);
+				int length = BinaryPrimitives.ReadUInt16BigEndian(_readBuffer.AsSpan(_readOffset, DnsRawPackage.LENGTH_HEADER_LENGTH));
+				_readOffset += DnsRawPackage.LENGTH_HEADER_LENGTH;
+				_readAvailable -= DnsRawPackage.LENGTH_HEADER_LENGTH;
 
 				buffer = ArrayPool<byte>.Shared.Rent(length + DnsRawPackage.LENGTH_HEADER_LENGTH);
 				BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) length);
 
-				if (!await TryReadAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, length), token))
+				int copied = Math.Min(_readAvailable, length);
+				if (copied > 0)
 				{
-					ArrayPool<byte>.Shared.Return(buffer);
-					MarkFaulty();
-					return null;
+					_readBuffer.AsSpan(_readOffset, copied).CopyTo(buffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, copied));
+					_readOffset += copied;
+					_readAvailable -= copied;
+				}
+
+				if (copied < length)
+				{
+					if (!await TryReadExactAsync(buffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH + copied, length - copied), token))
+					{
+						ArrayPool<byte>.Shared.Return(buffer);
+						MarkFaulty();
+						return null;
+					}
 				}
 
 				return new DnsReceivedRawPackage(buffer, length, _destinationEndPoint, _localEndPoint, isPooled: true);
@@ -150,7 +201,34 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 			}
 		}
 
-		private async ValueTask<bool> TryReadAsync(Memory<byte> buffer, CancellationToken token)
+		private async ValueTask<bool> EnsureBufferedBytesAsync(int neededBytes, CancellationToken token)
+		{
+			if (_readAvailable >= neededBytes)
+				return true;
+
+			if (_readOffset > 0)
+			{
+				if (_readAvailable > 0)
+					Buffer.BlockCopy(_readBuffer, _readOffset, _readBuffer, 0, _readAvailable);
+				_readOffset = 0;
+			}
+
+			while (_readAvailable < neededBytes)
+			{
+				if (token.IsCancellationRequested)
+					return false;
+
+				var chunk = await _stream.ReadAsync(_readBuffer.AsMemory(_readAvailable), token);
+				if (chunk == 0)
+					return false;
+
+				_readAvailable += chunk;
+			}
+
+			return true;
+		}
+
+		private async ValueTask<bool> TryReadExactAsync(Memory<byte> buffer, CancellationToken token)
 		{
 			var readBytes = 0;
 
@@ -207,7 +285,7 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 			// do nothing, is implemented in PipelinedClientConnection
 		}
 
-		public bool IsAlive => !IsFaulty && _client.IsConnected();
+		public bool IsAlive => !IsFaulty && _client.Connected;
 
 		public bool IsFaulty { get; private set; }
 

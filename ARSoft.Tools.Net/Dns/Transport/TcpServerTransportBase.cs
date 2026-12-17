@@ -136,6 +136,9 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 		protected readonly TTransport TransportInternal;
 		private readonly byte[] _lengthBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
 		private readonly SemaphoreSlim _sendLock = new(1, 1);
+		private readonly IPEndPoint _remoteEndPoint;
+		private readonly IPEndPoint _localEndPoint;
+		private CancellationTokenSource? _readCts;
 		private Stream? _stream;
 
 		protected TcpClient Client { get; }
@@ -148,17 +151,19 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 		/// <summary>
 		///   The remote endpoint of the connection
 		/// </summary>
-		public IPEndPoint RemoteEndPoint => (IPEndPoint) Client.Client.RemoteEndPoint!;
+		public IPEndPoint RemoteEndPoint => _remoteEndPoint;
 
 		/// <summary>
 		///   The local endpoint of the connection
 		/// </summary>
-		public IPEndPoint LocalEndPoint => (IPEndPoint) Client.Client.LocalEndPoint!;
+		public IPEndPoint LocalEndPoint => _localEndPoint;
 
 		protected TcpServerConnectionBase(TTransport transport, TcpClient client)
 		{
 			TransportInternal = transport;
 			Client = client;
+			_remoteEndPoint = (IPEndPoint) client.Client.RemoteEndPoint!;
+			_localEndPoint = (IPEndPoint) client.Client.LocalEndPoint!;
 		}
 
 		protected abstract Task<Stream?> GetStreamFromClientAsync(CancellationToken token);
@@ -217,17 +222,30 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 			if (_stream == null)
 				return false;
 
+			var cts = _readCts;
+			if (cts == null || !cts.TryReset())
+			{
+				cts?.Dispose();
+				cts = new CancellationTokenSource();
+				_readCts = cts;
+			}
+
+			cts.CancelAfter(timeout);
+			CancellationTokenRegistration reg = token.CanBeCanceled
+				? token.UnsafeRegister(static state => ((CancellationTokenSource) state!).Cancel(), cts)
+				: default;
+
 			try
 			{
 				var readBytes = 0;
 				while (readBytes < buffer.Length)
 				{
-					if (token.IsCancellationRequested || !Client.IsConnected())
+					if (token.IsCancellationRequested)
 						return false;
 
-					var newReadBytes = await _stream.ReadAsync(buffer.Slice(readBytes), token).WithTimeout(timeout, token);
+					var newReadBytes = await _stream.ReadAsync(buffer.Slice(readBytes), cts.Token);
 
-					if (newReadBytes == 0) // timeout
+					if (newReadBytes == 0) // timeout or EOF
 						return false;
 
 					readBytes += newReadBytes;
@@ -238,6 +256,11 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 			catch
 			{
 				return false;
+			}
+			finally
+			{
+				cts.CancelAfter(System.Threading.Timeout.Infinite);
+				reg.Dispose();
 			}
 		}
 
@@ -322,6 +345,7 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 
 		public void Dispose()
 		{
+			_readCts?.TryDispose();
 			_stream?.TryDispose();
 			Client.TryDispose();
 		}

@@ -205,21 +205,19 @@ namespace ARSoft.Tools.Net.Dns
 				bool isReliableRequested = query.IsReliableSendingRequested;
 				int endpointCount = endpoints != null ? endpoints.Count : orderedServers!.Count;
 
-				for (int pass = 0; pass < 2; pass++)
+				for (int ti = 0; ti < _transports.Length; ti++)
 				{
-					bool isPooledPass = pass == 0;
+					var transport = _transports[ti];
+					if (package.Length > transport.MaximumAllowedQuerySize)
+						continue;
 
-					for (int ti = 0; ti < _transports.Length; ti++)
+					if (isReliableRequested && !transport.SupportsReliableTransfer)
+						continue;
+
+					int startPass = transport.SupportsPooledConnections ? 0 : 1;
+					for (int pass = startPass; pass < 2; pass++)
 					{
-						var transport = _transports[ti];
-						if (isPooledPass && !transport.SupportsPooledConnections)
-							continue;
-
-						if (package.Length > transport.MaximumAllowedQuerySize)
-							continue;
-
-						if (isReliableRequested && !transport.SupportsReliableTransfer)
-							continue;
+						bool isPooledPass = pass == 0;
 
 						for (int ei = 0; ei < endpointCount; ei++)
 						{

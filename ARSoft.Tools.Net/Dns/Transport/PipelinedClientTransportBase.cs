@@ -362,7 +362,9 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 		private readonly ConcurrentStack<ReceiveWaiter> _waiterPool = new();
 		private readonly CancellationTokenSource _receiveCts = new();
 		private readonly CancellationToken _receiveToken;
-		private readonly TaskIdleCompletionSource _idleTcs;
+		private readonly Timer _idleTimer;
+		private long _lastActivityTicks;
+		private long _idleTimeoutMs;
 		private int _waiterPoolCount;
 		private int _isDisposed;
 
@@ -374,11 +376,47 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 			_receiveToken = _receiveCts.Token;
 
 			var idleTimeout = transport.IdleTimeout > TimeSpan.Zero ? transport.IdleTimeout : TimeSpan.FromSeconds(10);
-			_idleTcs = new TaskIdleCompletionSource(idleTimeout);
-			_idleTcs.Task.ContinueWith(static (_, state) => ((PipelinedClientConnection) state!).MarkFaulty(), this, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-			_idleTcs.Start();
+			_idleTimeoutMs = Math.Max(1, (long) idleTimeout.TotalMilliseconds);
+			_lastActivityTicks = Environment.TickCount64;
+			_idleTimer = new Timer(static state => ((PipelinedClientConnection) state!).CheckIdle(), this, _idleTimeoutMs, _idleTimeoutMs);
 
 			_ = Task.Run(ReceiveLoopAsync);
+		}
+
+		private void CheckIdle()
+		{
+			if (Volatile.Read(ref _isDisposed) != 0)
+				return;
+
+			lock (_receivers)
+			{
+				if (_receivers.Count > 0)
+					return;
+			}
+
+			var timeoutMs = Volatile.Read(ref _idleTimeoutMs);
+			if (timeoutMs <= 0)
+			{
+				MarkFaulty();
+				return;
+			}
+
+			var elapsed = Environment.TickCount64 - Volatile.Read(ref _lastActivityTicks);
+			if (elapsed >= timeoutMs)
+			{
+				MarkFaulty();
+				return;
+			}
+
+			var remaining = Math.Max(1, timeoutMs - elapsed);
+			try
+			{
+				_idleTimer.Change(remaining, timeoutMs);
+			}
+			catch (ObjectDisposedException)
+			{
+				// ignored
+			}
 		}
 
 		public IClientTransport Transport => _transport;
@@ -404,7 +442,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 						return new ValueTask<bool>(false);
 					}
 
-					_idleTcs.Pause();
+					Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
 					vt = _connection is IValueTaskClientConnection vtConn
 						? vtConn.SendValueTaskAsync(package, token)
 						: new ValueTask<bool>(_connection.SendAsync(package, token));
@@ -447,7 +485,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				if (Volatile.Read(ref _isDisposed) != 0)
 					return false;
 
-				_idleTcs.Pause();
+				Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
 				if (_connection is IValueTaskClientConnection vtConn)
 					return await vtConn.SendValueTaskAsync(package, token);
 
@@ -524,14 +562,10 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 
 					ReceiveWaiter? waiter = null;
 					bool buffered = false;
+					Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
 					lock (_receivers)
 					{
-						if (_receivers.Remove(packageId, out waiter))
-						{
-							if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-								_idleTcs.Start();
-						}
-						else if (Volatile.Read(ref _isDisposed) == 0)
+						if (!_receivers.Remove(packageId, out waiter) && Volatile.Read(ref _isDisposed) == 0)
 						{
 							_unmatchedResponses ??= new List<(DnsMessageIdentification, DnsReceivedRawPackage)>(4);
 							if (_unmatchedResponses.Count < 64)
@@ -592,21 +626,49 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				lock (_receivers)
 				{
 					TryTakeUnmatchedLocked(identification)?.ReturnPooledBuffer();
-					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-						_idleTcs.Start();
 				}
 				return ValueTask.FromCanceled<DnsReceivedRawPackage?>(token);
+			}
+
+			Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
+
+			if (!token.CanBeCanceled)
+			{
+				ReceiveWaiter waiterFast;
+				bool duplicateFast = false;
+
+				lock (_receivers)
+				{
+					var early = TryTakeUnmatchedLocked(identification);
+					if (early != null)
+						return new ValueTask<DnsReceivedRawPackage?>(early);
+
+					if (Volatile.Read(ref _isDisposed) != 0)
+						return new ValueTask<DnsReceivedRawPackage?>(result: null);
+
+					waiterFast = RentWaiter();
+					waiterFast.Prepare(this, identification, default);
+					if (!_receivers.TryAdd(identification, waiterFast))
+					{
+						duplicateFast = true;
+					}
+					else if (_receivers.Count == 1)
+					{
+						_wakeSource.SignalLocked(continueRunning: true);
+					}
+				}
+
+				if (duplicateFast)
+					waiterFast.TrySetResult(null);
+
+				return new ValueTask<DnsReceivedRawPackage?>(waiterFast, waiterFast.Version);
 			}
 
 			lock (_receivers)
 			{
 				var early = TryTakeUnmatchedLocked(identification);
 				if (early != null)
-				{
-					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-						_idleTcs.Start();
 					return new ValueTask<DnsReceivedRawPackage?>(early);
-				}
 
 				if (Volatile.Read(ref _isDisposed) != 0)
 					return new ValueTask<DnsReceivedRawPackage?>(result: null);
@@ -615,9 +677,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 			var waiter = RentWaiter();
 			waiter.Prepare(this, identification, token);
 
-			CancellationTokenRegistration ctr = token.CanBeCanceled
-				? token.Register(static state => ((ReceiveWaiter) state!).Cancel(), waiter)
-				: default;
+			CancellationTokenRegistration ctr = token.Register(static state => ((ReceiveWaiter) state!).Cancel(), waiter);
 
 			DnsReceivedRawPackage? lateEarly = null;
 			bool disposed = false;
@@ -628,8 +688,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				lateEarly = TryTakeUnmatchedLocked(identification);
 				if (lateEarly != null)
 				{
-					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-						_idleTcs.Start();
+					// delivered below
 				}
 				else if (Volatile.Read(ref _isDisposed) != 0)
 				{
@@ -637,21 +696,16 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				}
 				else if (waiter.IsCompleted || token.IsCancellationRequested)
 				{
-					if (_receivers.Count == 0)
-						_idleTcs.Start();
 					ctr.Dispose();
 					return new ValueTask<DnsReceivedRawPackage?>(waiter, waiter.Version);
 				}
 				else if (!_receivers.TryAdd(identification, waiter))
 				{
 					duplicateId = true;
-					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-						_idleTcs.Start();
 				}
 				else
 				{
 					waiter.SetRegistration(ctr);
-					_idleTcs.Pause();
 					if (_receivers.Count == 1)
 						_wakeSource.SignalLocked(continueRunning: true);
 				}
@@ -681,8 +735,6 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 				if (_receivers.TryGetValue(identification, out var current) && ReferenceEquals(current, expectedWaiter))
 				{
 					_receivers.Remove(identification);
-					if (_receivers.Count == 0 && Volatile.Read(ref _isDisposed) == 0)
-						_idleTcs.Start();
 				}
 			}
 		}
@@ -692,7 +744,29 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 			if (!timeout.HasValue)
 				return;
 
-			_idleTcs.SetIdleTimeout(timeout.Value > TimeSpan.Zero ? timeout.Value : TimeSpan.Zero);
+			var newMs = timeout.Value > TimeSpan.Zero ? Math.Max(1, (long) timeout.Value.TotalMilliseconds) : 0;
+			var prevMs = Interlocked.Exchange(ref _idleTimeoutMs, newMs);
+			Volatile.Write(ref _lastActivityTicks, Environment.TickCount64);
+
+			if (newMs != prevMs && Volatile.Read(ref _isDisposed) == 0)
+			{
+				bool hasPending;
+				lock (_receivers)
+					hasPending = _receivers.Count > 0;
+
+				if (!hasPending)
+				{
+					var period = newMs > 0 ? newMs : 1;
+					try
+					{
+						_idleTimer.Change(period, period);
+					}
+					catch (ObjectDisposedException)
+					{
+						// ignored
+					}
+				}
+			}
 
 			_connection.RestartIdleTimeout(timeout);
 		}
@@ -707,7 +781,7 @@ public abstract class PipelinedClientTransportBase : IClientTransport, IValueTas
 			_transport.RemoveFromPool(this);
 			_receiveCts.Cancel();
 			_connection.MarkFaulty();
-			_idleTcs.TryDispose();
+			_idleTimer.TryDispose();
 			_connection.TryDispose();
 
 			ReceiveWaiter[]? pending = null;

@@ -24,6 +24,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using ARSoft.Tools.Net.Dns;
+using CommunityToolkit.HighPerformance.Buffers;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Digests;
 
@@ -42,6 +43,8 @@ namespace ARSoft.Tools.Net
 		public static DomainName Root { get; } = new(Array.Empty<string>());
 
 		internal static DomainName Asterisk { get; } = new(new[] { "*" });
+
+		internal static readonly StringPool LabelPool = new(2048);
 
 		/// <summary>
 		///   Creates a new instance of the DomainName class
@@ -269,7 +272,7 @@ namespace ARSoft.Tools.Net
 						return false;
 					}
 
-					name = new DomainName(new[] { span.Length == s.Length ? s : s.Substring(0, span.Length) });
+					name = new DomainName(new[] { span.Length == s.Length ? s : LabelPool.GetOrAdd(span) });
 					return true;
 				}
 
@@ -289,7 +292,7 @@ namespace ARSoft.Tools.Net
 						return false;
 					}
 
-					fastLabels[idx++] = s.Substring(offset, labelLen);
+					fastLabels[idx++] = LabelPool.GetOrAdd(span.Slice(offset, labelLen));
 
 					if (dot < 0)
 						break;

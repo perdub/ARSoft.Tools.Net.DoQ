@@ -154,7 +154,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 					return null;
 				}
 
-				return new QuicClientConnection(this, pooled, conn, effectiveTimeout);
+				return pooled.RentConnection(this, conn, effectiveTimeout);
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested)
 			{
@@ -202,7 +202,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 
 			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
-			return new ValueTask<IClientConnection?>(new QuicClientConnection(this, pooled, conn, timeoutMs));
+			return new ValueTask<IClientConnection?>(pooled.RentConnection(this, conn, timeoutMs));
 		}
 
 		return AwaitPooledConnectionAsync(key, pooled, token);
@@ -222,7 +222,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			}
 
 			int timeoutMs = Volatile.Read(ref _lastQueryTimeoutMs);
-			return new QuicClientConnection(this, pooled, conn, timeoutMs);
+			return pooled.RentConnection(this, conn, timeoutMs);
 		}
 		catch
 		{
@@ -421,12 +421,16 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 
 	internal sealed class PooledQuicConnection
 	{
+		private const int MaxPooledClientConnections = 64;
+
 		private long _lastActivityTicks = Environment.TickCount64;
 		private int _invalidated;
 		private int _closed;
 		private int _activeStreamCount;
 		private int _unsolicitedResetCount;
 		private QuicConnection? _connection;
+		private readonly ConcurrentQueue<QuicClientConnection> _connectionItemPool = new();
+		private int _connectionItemPoolCount;
 
 		public PoolKey Key { get; }
 		public Task<QuicConnection?> ConnectTask { get; private set; } = null!;
@@ -486,11 +490,41 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			Interlocked.Exchange(ref _invalidated, 1);
 		}
 
+		public QuicClientConnection RentConnection(QuicClientTransport transport, QuicConnection connection, int queryTimeout)
+		{
+			if (_connectionItemPool.TryDequeue(out var item))
+			{
+				Interlocked.Decrement(ref _connectionItemPoolCount);
+				item.ResetForReuse(queryTimeout);
+				return item;
+			}
+
+			return new QuicClientConnection(transport, this, connection, queryTimeout);
+		}
+
+		public bool TryReturnConnection(QuicClientConnection item)
+		{
+			if (IsInvalidated || Interlocked.Increment(ref _connectionItemPoolCount) > MaxPooledClientConnections)
+			{
+				Interlocked.Decrement(ref _connectionItemPoolCount);
+				return false;
+			}
+
+			_connectionItemPool.Enqueue(item);
+			return true;
+		}
+
 		public async Task CloseAsync(DoQErrorCode errorCode)
 		{
 			MarkInvalidated();
 			if (Interlocked.Exchange(ref _closed, 1) != 0)
 				return;
+
+			while (_connectionItemPool.TryDequeue(out var pooledItem))
+			{
+				Interlocked.Decrement(ref _connectionItemPoolCount);
+				pooledItem.DisposePermanent();
+			}
 
 			QuicConnection? conn = _connection;
 			if (conn == null)
@@ -510,18 +544,22 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 		}
 	}
 
-	private sealed class QuicClientConnection : IClientConnection, IPooledReconnectHint, IValueTaskClientConnection
+	internal sealed class QuicClientConnection : IClientConnection, IPooledReconnectHint, IValueTaskClientConnection
 	{
 		private readonly QuicClientTransport _transport;
 		private readonly PooledQuicConnection _pooled;
 		private readonly QuicConnection _connection;
-		private readonly int _queryTimeout;
 		private readonly IPEndPoint _remoteEndpoint;
 		private readonly IPEndPoint _localEndpoint;
 		private readonly byte[] _lenScratch = new byte[2];
 
+		private int _queryTimeout;
+		private DnsReceivedRawPackage? _reusableResponsePackage;
 		private CancellationTokenSource? _requestCts;
-		private CancellationToken _requestExternalToken;
+		private CancellationTokenRegistration _disposeCtsReg;
+		private CancellationTokenRegistration _externalCtsReg;
+		private bool _requestTokenPrepared;
+		private bool _externalTokenLinked;
 		private int _peerSentStopSending;
 		private bool _writesClosedHooked;
 
@@ -552,18 +590,59 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			_localEndpoint = pooled.LocalEndPoint ?? new IPEndPoint(IPAddress.Any, 0);
 		}
 
+		internal void ResetForReuse(int queryTimeout)
+		{
+			_queryTimeout = queryTimeout > 0 ? queryTimeout : 5000;
+			IsFaulty = false;
+			_peerSentStopSending = 0;
+			_writesClosedHooked = false;
+			_requestTokenPrepared = false;
+			_externalTokenLinked = false;
+			_stream = null;
+			_originalTxId = 0;
+			_streamRegistered = false;
+			_streamReadsCompleted = false;
+			_streamAborted = false;
+			_protocolError = false;
+			_receivedAnyXfrChunk = false;
+			if (_reusableResponsePackage != null)
+				_reusableResponsePackage.PreParsedMessage = null;
+			Volatile.Write(ref _disposed, 0);
+		}
+
 		private CancellationToken GetOrCreateRequestToken(CancellationToken externalToken)
 		{
-			if (_requestCts == null || !externalToken.Equals(_requestExternalToken))
+			if (!_requestTokenPrepared)
 			{
-				_requestCts?.Dispose();
-				_requestCts = externalToken.CanBeCanceled
-					? CancellationTokenSource.CreateLinkedTokenSource(externalToken, _transport._disposeCts.Token)
-					: CancellationTokenSource.CreateLinkedTokenSource(_transport._disposeCts.Token);
-				_requestExternalToken = externalToken;
+				_requestTokenPrepared = true;
+				var cts = _requestCts;
+				if (cts == null || !cts.TryReset())
+				{
+					cts?.Dispose();
+					cts = new CancellationTokenSource();
+					_requestCts = cts;
+				}
+
+				_disposeCtsReg = _transport._disposeCts.Token.UnsafeRegister(
+					static state => ((CancellationTokenSource) state!).Cancel(),
+					cts);
+				if (externalToken.CanBeCanceled)
+				{
+					_externalTokenLinked = true;
+					_externalCtsReg = externalToken.UnsafeRegister(
+						static state => ((CancellationTokenSource) state!).Cancel(),
+						cts);
+				}
+			}
+			else if (externalToken.CanBeCanceled && !_externalTokenLinked)
+			{
+				_externalTokenLinked = true;
+				_externalCtsReg = externalToken.UnsafeRegister(
+					static state => ((CancellationTokenSource) state!).Cancel(),
+					_requestCts!);
 			}
 
-			_requestCts.CancelAfter(_queryTimeout);
+			_requestCts!.CancelAfter(_queryTimeout);
 			return _requestCts.Token;
 		}
 
@@ -663,7 +742,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			try
 			{
 				var readToken = GetOrCreateRequestToken(token);
-				if (!_writesClosedHooked)
+				if (!_writesClosedHooked && !_stream.WritesClosed.IsCompletedSuccessfully)
 				{
 					_writesClosedHooked = true;
 					_ = _stream.WritesClosed.ContinueWith((t, state) =>
@@ -754,10 +833,19 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 				_pooled.ResetUnsolicitedResets();
 
 				handedOffBuffer = true;
-				return new DnsReceivedRawPackage(fullBuf, length, _remoteEndpoint, _localEndpoint, isPooled: true)
+				var responsePkg = _reusableResponsePackage;
+				if (responsePkg == null)
 				{
-					PreParsedMessage = parsedMessage is { TSigOptions: null } ? parsedMessage : null
-				};
+					responsePkg = new DnsReceivedRawPackage(fullBuf, length, _remoteEndpoint, _localEndpoint, isPooled: true);
+					_reusableResponsePackage = responsePkg;
+				}
+				else
+				{
+					responsePkg.ResetPooled(fullBuf, length, _remoteEndpoint, _localEndpoint);
+				}
+
+				responsePkg.PreParsedMessage = parsedMessage is { TSigOptions: null } ? parsedMessage : null;
+				return responsePkg;
 			}
 			catch (QuicException qe)
 			{
@@ -920,14 +1008,27 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			if (Interlocked.Exchange(ref _disposed, 1) != 0)
 				return;
 
-			_requestCts?.Dispose();
-			_requestCts = null;
+			_externalCtsReg.Dispose();
+			_externalCtsReg = default;
+			_disposeCtsReg.Dispose();
+			_disposeCtsReg = default;
+			try
+			{
+				_requestCts?.CancelAfter(Timeout.Infinite);
+			}
+			catch (ObjectDisposedException)
+			{
+				// ignored
+			}
 
+			bool canReuse = !IsFaulty && !_protocolError && !_streamAborted && !_pooled.IsInvalidated;
 			var stream = _stream;
+			_stream = null;
 			if (stream != null)
 			{
 				if (!_streamReadsCompleted && !_streamAborted)
 				{
+					canReuse = false;
 					try
 					{
 						stream.Abort(QuicAbortDirection.Read, (long) DoQErrorCode.RequestCancelled);
@@ -938,11 +1039,30 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 					}
 				}
 
+				if (_writesClosedHooked && !stream.WritesClosed.IsCompleted)
+					canReuse = false;
+
 				if (_streamRegistered)
 					_pooled.DecrementStreams();
 
 				_ = SafeDisposeStreamAsync(stream);
 			}
+
+			if (canReuse && _pooled.TryReturnConnection(this))
+				return;
+
+			DisposePermanent();
+		}
+
+		internal void DisposePermanent()
+		{
+			_externalCtsReg.Dispose();
+			_externalCtsReg = default;
+			_disposeCtsReg.Dispose();
+			_disposeCtsReg = default;
+			_requestCts?.Dispose();
+			_requestCts = null;
+			_reusableResponsePackage = null;
 		}
 	}
 }
