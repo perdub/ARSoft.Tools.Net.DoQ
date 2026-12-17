@@ -183,7 +183,10 @@ public static class EndpointRouteBuilderExtensions
 		var rawPackageOwnedByEventArgs = false;
 		if (enableQueryPooling && eventArgs.TryDetachPreEncodedBuffer(out var preEncodedBuffer, out var preEncodedLength))
 		{
-			responsePackage = new DnsRawPackage(preEncodedBuffer, preEncodedLength, isPooled: true);
+			responsePackage = new DnsRawPackage(
+				new ArraySegment<byte>(preEncodedBuffer, 0, DnsRawPackage.LENGTH_HEADER_LENGTH + preEncodedLength),
+				preEncodedLength,
+				preEncodedBuffer);
 		}
 		else if (eventArgs.RawResponsePackage != null)
 		{
