@@ -34,6 +34,7 @@ internal interface IBatchServerSession : IDisposable
 {
 	int DrainReady(Span<IServerConnection?> destination);
 	bool TryEnqueueSend(IPEndPoint remoteEndpoint, DnsRawPackage package);
+	bool TryEnqueueSendBuffer(IPEndPoint remoteEndpoint, byte[] pooledBuffer, int payloadLength);
 	ValueTask FlushAsync(CancellationToken token = default);
 }
 

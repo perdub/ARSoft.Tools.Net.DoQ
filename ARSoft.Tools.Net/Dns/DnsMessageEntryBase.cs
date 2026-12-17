@@ -56,6 +56,14 @@ public abstract class DnsMessageEntryBase : IEquatable<DnsMessageEntryBase>
 		RecordClass = recordClass;
 	}
 
+	internal void ResetEntry(DomainName name, RecordType recordType, RecordClass recordClass)
+	{
+		Name = name;
+		RecordType = recordType;
+		RecordClass = recordClass;
+		_hashCode = null;
+	}
+
 	protected internal abstract void WriteRfc8427Json(Utf8JsonWriter writer, JsonSerializerOptions options);
 
 	/// <summary>

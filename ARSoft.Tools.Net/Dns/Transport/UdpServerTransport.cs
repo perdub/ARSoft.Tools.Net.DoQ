@@ -393,10 +393,29 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 
 	private sealed unsafe class LinuxBatchReader
 	{
+		private const int EndPointCacheSize = 32;
+		private const int EndPointCacheMask = EndPointCacheSize - 1;
+
+		private struct EndPointV4CacheEntry
+		{
+			public uint Addr;
+			public ushort Port;
+			public IPEndPoint? EndPoint;
+		}
+
+		private struct EndPointV6CacheEntry
+		{
+			public UInt128 Addr;
+			public ushort Port;
+			public IPEndPoint? EndPoint;
+		}
+
 		private readonly byte[] _payloadSlab;
 		private readonly byte[] _sockAddrs;
 		private readonly IoVec[] _ioVecs;
 		private readonly MMsgHdr[] _msgs;
+		private readonly EndPointV4CacheEntry[] _v4EndPointCache = new EndPointV4CacheEntry[EndPointCacheSize];
+		private readonly EndPointV6CacheEntry[] _v6EndPointCache = new EndPointV6CacheEntry[EndPointCacheSize];
 		private int _lastCount = BatchSize;
 		private uint _cachedV4Addr;
 		private IPAddress? _cachedV4Ip;
@@ -569,11 +588,20 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 				var port = BinaryPrimitives.ReadUInt16BigEndian(sa.Slice(2, 2));
 				var addrBytes = sa.Slice(4, 4);
 				var rawAddr = MemoryMarshal.Read<uint>(addrBytes);
+				var slotIdx = (int) ((rawAddr ^ port) & EndPointCacheMask);
+				ref var epEntry = ref _v4EndPointCache[slotIdx];
+				if (epEntry.EndPoint != null && epEntry.Addr == rawAddr && epEntry.Port == port)
+					return epEntry.EndPoint;
+
 				var ip = _cachedV4Ip != null && _cachedV4Addr == rawAddr
 					? _cachedV4Ip
 					: (_cachedV4Ip = new IPAddress(addrBytes));
 				_cachedV4Addr = rawAddr;
-				return new IPEndPoint(ip, port);
+				var ep = new IPEndPoint(ip, port);
+				epEntry.Addr = rawAddr;
+				epEntry.Port = port;
+				epEntry.EndPoint = ep;
+				return ep;
 			}
 
 			if (family == AfInet6 && sa.Length >= 28)
@@ -585,11 +613,20 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 					return new IPEndPoint(new IPAddress(addrBytes, scopeId), port);
 
 				var v6Key = MemoryMarshal.Read<UInt128>(addrBytes);
+				var slotIdx = (int) ((v6Key.GetHashCode() ^ port) & EndPointCacheMask);
+				ref var epEntry = ref _v6EndPointCache[slotIdx];
+				if (epEntry.EndPoint != null && epEntry.Addr == v6Key && epEntry.Port == port)
+					return epEntry.EndPoint;
+
 				var ip = _cachedV6Ip != null && _cachedV6Key == v6Key
 					? _cachedV6Ip
 					: (_cachedV6Ip = new IPAddress(addrBytes));
 				_cachedV6Key = v6Key;
-				return new IPEndPoint(ip, port);
+				var ep = new IPEndPoint(ip, port);
+				epEntry.Addr = v6Key;
+				epEntry.Port = port;
+				epEntry.EndPoint = ep;
+				return ep;
 			}
 
 			return null;
@@ -599,7 +636,32 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 	private struct PendingSendItem
 	{
 		public IPEndPoint RemoteEndPoint;
-		public DnsRawPackage Package;
+		public byte[]? PooledBuffer;
+		public int PayloadLength;
+		public DnsRawPackage? Package;
+
+		public readonly ReadOnlySpan<byte> PayloadSpan =>
+			PooledBuffer != null
+				? PooledBuffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH, PayloadLength)
+				: Package!.PayloadSpan;
+
+		public readonly ReadOnlyMemory<byte> PayloadMemory =>
+			PooledBuffer != null
+				? PooledBuffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH, PayloadLength)
+				: Package!.PayloadMemory;
+
+		public void ReturnBuffer()
+		{
+			if (PooledBuffer != null)
+			{
+				ArrayPool<byte>.Shared.Return(PooledBuffer);
+				PooledBuffer = null;
+			}
+			else
+			{
+				Package?.ReturnPooledBuffer();
+			}
+		}
 	}
 
 	private sealed unsafe class LinuxBatchSender
@@ -658,7 +720,7 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 					if (saLen == 0)
 						return 0;
 
-					var mem = item.Package.PayloadMemory;
+					var mem = item.PayloadMemory;
 					var mh = mem.Pin();
 					_pinHandles[pinnedCount++] = mh;
 					iovPtr[i].iov_base = mh.Pointer;
@@ -735,6 +797,20 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 			return true;
 		}
 
+		public bool TryEnqueueSendBuffer(IPEndPoint remoteEndpoint, byte[] pooledBuffer, int payloadLength)
+		{
+			if (_pendingCount >= _pendingSends.Length)
+				return false;
+
+			_pendingSends[_pendingCount++] = new PendingSendItem
+			{
+				RemoteEndPoint = remoteEndpoint,
+				PooledBuffer = pooledBuffer,
+				PayloadLength = payloadLength,
+			};
+			return true;
+		}
+
 		public ValueTask FlushAsync(CancellationToken token = default)
 		{
 			var count = _pendingCount;
@@ -745,9 +821,9 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 			{
 				ref var single = ref _pendingSends[0];
 				if (!token.IsCancellationRequested
-					&& TrySendSync(_transport._socket, _transport._isV6Socket, _transport._isDualModeV6, single.Package.PayloadSpan, single.RemoteEndPoint, out _))
+					&& TrySendSync(_transport._socket, _transport._isV6Socket, _transport._isDualModeV6, single.PayloadSpan, single.RemoteEndPoint, out _))
 				{
-					single.Package.ReturnPooledBuffer();
+					single.ReturnBuffer();
 					single = default;
 					_pendingCount = 0;
 					return ValueTask.CompletedTask;
@@ -762,7 +838,7 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 
 			for (var i = 0; i < sentCount; i++)
 			{
-				_pendingSends[i].Package.ReturnPooledBuffer();
+				_pendingSends[i].ReturnBuffer();
 				_pendingSends[i] = default;
 			}
 
@@ -785,7 +861,7 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 					_pendingSends[i] = default;
 					try
 					{
-						await _transport._socket.SendToAsync(item.Package.PayloadMemory, SocketFlags.None, item.RemoteEndPoint, token).ConfigureAwait(false);
+						await _transport._socket.SendToAsync(item.PayloadMemory, SocketFlags.None, item.RemoteEndPoint, token).ConfigureAwait(false);
 					}
 					catch
 					{
@@ -793,7 +869,7 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 					}
 					finally
 					{
-						item.Package.ReturnPooledBuffer();
+						item.ReturnBuffer();
 					}
 				}
 			}
@@ -807,7 +883,7 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 		{
 			for (var i = 0; i < _pendingCount; i++)
 			{
-				_pendingSends[i].Package?.ReturnPooledBuffer();
+				_pendingSends[i].ReturnBuffer();
 				_pendingSends[i] = default;
 			}
 			_pendingCount = 0;

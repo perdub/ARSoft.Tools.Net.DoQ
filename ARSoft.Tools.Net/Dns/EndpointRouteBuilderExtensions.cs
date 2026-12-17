@@ -55,7 +55,16 @@ public static class EndpointRouteBuilderExtensions
 		string pattern,
 		DnsQueryReceivedDelegate handler)
 	{
-		return endpoints.MapDnsOverHttps(pattern, (package, context, token) => HandleQueryReceivedAsync(package, context, handler, token));
+		return endpoints.MapDnsOverHttps(pattern, handler, enableQueryPooling: false);
+	}
+
+	public static IEndpointConventionBuilder MapDnsOverHttps(
+		this IEndpointRouteBuilder endpoints,
+		string pattern,
+		DnsQueryReceivedDelegate handler,
+		bool enableQueryPooling)
+	{
+		return endpoints.MapDnsOverHttps(pattern, (package, context, token) => HandleQueryReceivedAsync(package, context, handler, enableQueryPooling, token));
 	}
 
 	private static async Task<DnsRawPackage?> HandleRequestAsync(DnsReceivedRawPackage content, HttpContext ctx, DnsHttpsRequestDelegate handler, CancellationToken token)
@@ -85,39 +94,123 @@ public static class EndpointRouteBuilderExtensions
 		return (dnsResponse ?? dnsQuery.CreateFailureResponse()).Encode();
 	}
 
-	private static async Task<DnsRawPackage?> HandleQueryReceivedAsync(DnsReceivedRawPackage content, HttpContext ctx, DnsQueryReceivedDelegate handler, CancellationToken token)
+	[ThreadStatic]
+	private static DnsMessage? t_dohPooledQuery;
+
+	[ThreadStatic]
+	private static QueryReceivedEventArgs? t_dohCachedEventArgs;
+
+	private static async Task<DnsRawPackage?> HandleQueryReceivedAsync(DnsReceivedRawPackage content, HttpContext ctx, DnsQueryReceivedDelegate handler, bool enableQueryPooling, CancellationToken token)
 	{
 		DnsMessageBase dnsQuery;
+		DnsMessage? pooledQuery = null;
 
 		try
 		{
-			dnsQuery = DnsMessageBase.CreateByFlag(content.ToArraySegment(false), null, null);
+			var seg = content.ToArraySegment(false);
+			var span = seg.AsSpan();
+			if (enableQueryPooling
+				&& span.Length >= 12
+				&& (OperationCode) ((BinaryPrimitives.ReadUInt16BigEndian(span.Slice(2, 2)) & 0x7800) >> 11) != OperationCode.Update)
+			{
+				pooledQuery = t_dohPooledQuery;
+				t_dohPooledQuery = null;
+				pooledQuery ??= new DnsMessage(initializeTransactionId: false);
+				pooledQuery.ReparseSpan(span, seg, null, null);
+				dnsQuery = pooledQuery;
+			}
+			else
+			{
+				dnsQuery = DnsMessageBase.CreateByFlag(seg, null, null);
+			}
+
 			dnsQuery.RawPacketBytes = content.PayloadMemory;
 		}
 		catch
 		{
+			if (pooledQuery != null)
+			{
+				pooledQuery.ResetForPool();
+				t_dohPooledQuery = pooledQuery;
+			}
+
 			await Results.StatusCode((int) HttpStatusCode.UnprocessableEntity).ExecuteAsync(ctx);
 			return null;
 		}
 
-		var eventArgs = new QueryReceivedEventArgs(dnsQuery, TransportProtocol.Https, content.RemoteEndpoint);
+		QueryReceivedEventArgs? eventArgs = null;
+		if (enableQueryPooling)
+		{
+			eventArgs = t_dohCachedEventArgs;
+			if (eventArgs != null)
+			{
+				t_dohCachedEventArgs = null;
+				eventArgs.Reset(dnsQuery, TransportProtocol.Https, content.RemoteEndpoint);
+			}
+			else
+			{
+				eventArgs = new QueryReceivedEventArgs(dnsQuery, TransportProtocol.Https, content.RemoteEndpoint);
+			}
+		}
+		else
+		{
+			eventArgs = new QueryReceivedEventArgs(dnsQuery, TransportProtocol.Https, content.RemoteEndpoint);
+		}
+
+		var syncCompleted = false;
 		try
 		{
-			await handler(eventArgs, ctx, token).ConfigureAwait(false);
+			var handlerTask = handler(eventArgs, ctx, token);
+			if (handlerTask.IsCompletedSuccessfully)
+			{
+				syncCompleted = true;
+			}
+			else
+			{
+				await handlerTask.ConfigureAwait(false);
+			}
 		}
 		catch
 		{
-			// ignored
+			syncCompleted = false;
 		}
 		finally
 		{
 			dnsQuery.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
 		}
 
-		if (eventArgs.RawResponsePackage != null)
-			return eventArgs.RawResponsePackage;
+		DnsRawPackage responsePackage;
+		var rawPackageOwnedByEventArgs = false;
+		if (enableQueryPooling && eventArgs.TryDetachPreEncodedBuffer(out var preEncodedBuffer, out var preEncodedLength))
+		{
+			responsePackage = new DnsRawPackage(preEncodedBuffer, preEncodedLength, isPooled: true);
+		}
+		else if (eventArgs.RawResponsePackage != null)
+		{
+			responsePackage = eventArgs.RawResponsePackage;
+			rawPackageOwnedByEventArgs = true;
+		}
+		else
+		{
+			responsePackage = (eventArgs.Response ?? dnsQuery.CreateFailureResponse()).Encode();
+		}
 
-		return (eventArgs.Response ?? dnsQuery.CreateFailureResponse()).Encode();
+		if (syncCompleted)
+		{
+			if (pooledQuery != null && !ReferenceEquals(eventArgs.Response, dnsQuery) && dnsQuery.TSigOptions == null)
+			{
+				pooledQuery.ResetForPool();
+				t_dohPooledQuery = pooledQuery;
+			}
+
+			if (enableQueryPooling && !rawPackageOwnedByEventArgs)
+			{
+				eventArgs.Reset(null!, default, null!);
+				t_dohCachedEventArgs = eventArgs;
+			}
+		}
+
+		return responsePackage;
 	}
 
 	internal static IEndpointConventionBuilder MapDnsOverHttps(

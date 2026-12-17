@@ -38,6 +38,9 @@ public class DnsQuestion : DnsMessageEntryBase, IEquatable<DnsQuestion>
 	/// <param name="recordClass"> Record class </param>
 	public DnsQuestion(DomainName name, RecordType recordType, RecordClass recordClass) : base(name, recordType, recordClass) { }
 
+	internal void Reset(DomainName name, RecordType recordType, RecordClass recordClass)
+		=> ResetEntry(name, recordType, recordClass);
+
 	internal override int MaximumLength => Name.MaximumRecordDataLength + 6;
 
 	internal void Encode(Span<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort>? domainNames)

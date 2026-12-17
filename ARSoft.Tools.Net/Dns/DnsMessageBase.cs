@@ -43,6 +43,23 @@ namespace ARSoft.Tools.Net.Dns
 	[JsonConverter(typeof(Rfc8427JsonConverter<DnsMessageBase>))]
 	public abstract class DnsMessageBase
 	{
+		private const int WireDomainCacheSize = 4096;
+		private const int WireDomainCacheMask = WireDomainCacheSize - 1;
+
+		private sealed class WireDomainCacheEntry
+		{
+			public readonly byte[] WireBytes;
+			public readonly DomainName Name;
+
+			public WireDomainCacheEntry(byte[] wireBytes, DomainName name)
+			{
+				WireBytes = wireBytes;
+				Name = name;
+			}
+		}
+
+		private static readonly WireDomainCacheEntry?[] s_wireDomainCache = new WireDomainCacheEntry?[WireDomainCacheSize];
+
 		[ThreadStatic]
 		private static Dictionary<DomainName, ushort>? _compressionDictionary;
 
@@ -464,13 +481,38 @@ namespace ARSoft.Tools.Net.Dns
 			return new TMessage();
 		}
 
+		internal void ReparseSpan(ReadOnlySpan<byte> span, ArraySegment<byte>? segment, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
+		{
+			TSigOptions = null;
+			RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+			ClearSectionsForPool(keepQuestionSlot: true);
+			ParseInternal(span, null, segment, tsigKeySelector, originalMac);
+		}
+
+		internal void ResetForPool()
+		{
+			TSigOptions = null;
+			RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+			ClearSectionsForPool(keepQuestionSlot: true);
+			if (_additionalRecords != null && _additionalRecords.Count > 0)
+				_additionalRecords.Clear();
+		}
+
 		private void ParseInternal(ReadOnlySpan<byte> span, IList<byte>? dataList, ArraySegment<byte>? segment, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
 		{
 			int currentPosition = 0;
 
 			ParseHeaderSpan(span, ref currentPosition, out int questionCount, out int answerRecordCount, out int authorityRecordCount, out int additionalRecordCount);
 
-			if (questionCount > 0)
+			if (questionCount == 0)
+			{
+				ClearSectionsForPool(keepQuestionSlot: false);
+			}
+			else if (questionCount == 1 && TryReuseSingleQuestion(span, ref currentPosition))
+			{
+				// Single pooled DnsQuestion updated in place.
+			}
+			else
 			{
 				var targetQuestions = GetOrPrepareQuestionList(questionCount);
 				if (targetQuestions != null)
@@ -616,6 +658,10 @@ namespace ARSoft.Tools.Net.Dns
 		}
 
 		internal virtual List<DnsQuestion>? GetOrPrepareQuestionList(int capacity) => null;
+
+		internal virtual bool TryReuseSingleQuestion(ReadOnlySpan<byte> span, ref int currentPosition) => false;
+
+		internal virtual void ClearSectionsForPool(bool keepQuestionSlot) { }
 
 		protected void ParseQuestionSection(IList<byte> data, ref int currentPosition, int recordCount)
 		{
@@ -857,6 +903,63 @@ namespace ARSoft.Tools.Net.Dns
 		}
 
 		private static DomainName ParseDomainName(ReadOnlySpan<byte> resultData, int currentPosition, out int uncompressedLabelBytes)
+		{
+			int scanPos = currentPosition;
+			int maxPos = resultData.Length;
+			uint hash = 2166136261u;
+			int wireLen = 0;
+
+			while (scanPos < maxPos)
+			{
+				byte len = resultData[scanPos++];
+				wireLen++;
+				hash = (hash ^ len) * 16777619u;
+
+				if (len == 0)
+				{
+					if (wireLen == 1)
+					{
+						uncompressedLabelBytes = 1;
+						return DomainName.Root;
+					}
+
+					if (wireLen <= 128)
+					{
+						var wireSpan = resultData.Slice(currentPosition, wireLen);
+						var slotIdx = (int) (hash & WireDomainCacheMask);
+						var cached = Volatile.Read(ref s_wireDomainCache[slotIdx]);
+						if (cached != null && cached.WireBytes.AsSpan().SequenceEqual(wireSpan))
+						{
+							uncompressedLabelBytes = wireLen;
+							return cached.Name;
+						}
+
+						var parsed = ParseDomainNameUncached(resultData, currentPosition, out uncompressedLabelBytes);
+						if (uncompressedLabelBytes == wireLen && parsed != DomainName.Root)
+						{
+							Volatile.Write(ref s_wireDomainCache[slotIdx], new WireDomainCacheEntry(wireSpan.ToArray(), parsed));
+						}
+						return parsed;
+					}
+
+					break;
+				}
+
+				if (len >= 64 || scanPos + len > maxPos || wireLen + len > 128)
+					break;
+
+				var labelSlice = resultData.Slice(scanPos, len);
+				for (int k = 0; k < labelSlice.Length; k++)
+					hash = (hash ^ labelSlice[k]) * 16777619u;
+
+				scanPos += len;
+				wireLen += len;
+			}
+
+			return ParseDomainNameUncached(resultData, currentPosition, out uncompressedLabelBytes);
+		}
+
+		private static DomainName ParseDomainNameUncached(ReadOnlySpan<byte> resultData, int currentPosition, out int uncompressedLabelBytes)
 		{
 			LabelBuffer8 inlineLabels = default;
 			int labelCount = 0;

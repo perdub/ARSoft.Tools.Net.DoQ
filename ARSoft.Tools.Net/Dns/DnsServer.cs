@@ -17,6 +17,7 @@
 #endregion
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -33,6 +34,16 @@ namespace ARSoft.Tools.Net.Dns
 	/// </summary>
 	public class DnsServer : IDisposable
 	{
+		[ThreadStatic]
+		private static DnsMessage? t_pooledQuery;
+
+		[ThreadStatic]
+		private static QueryReceivedEventArgs? t_cachedEventArgs;
+
+		/// <summary>
+		///   Enables per-thread pooling of parsed <see cref="DnsMessage" /> query instances when <see cref="QueryReceived" /> handlers complete synchronously without retaining the query object.
+		/// </summary>
+		public bool EnableQueryPooling { get; set; }
 		/// <summary>
 		///   Represents the method, that will be called to get the keydata for processing a tsig signed message
 		/// </summary>
@@ -549,6 +560,7 @@ namespace ARSoft.Tools.Net.Dns
 			CancellationToken token)
 		{
 			DnsMessageBase? query = null;
+			DnsMessage? pooledQuery = null;
 			byte[]? tsigMac;
 			try
 			{
@@ -558,7 +570,23 @@ namespace ARSoft.Tools.Net.Dns
 				}
 				else
 				{
-					query = DnsMessageBase.CreateByFlag(queryPackage.ToArraySegment(false), TsigKeySelector, null);
+					var seg = queryPackage.ToArraySegment(false);
+					var span = seg.AsSpan();
+					if (EnableQueryPooling
+						&& TsigKeySelector == null
+						&& span.Length >= 12
+						&& (OperationCode) ((BinaryPrimitives.ReadUInt16BigEndian(span.Slice(2, 2)) & 0x7800) >> 11) != OperationCode.Update)
+					{
+						pooledQuery = t_pooledQuery;
+						t_pooledQuery = null;
+						pooledQuery ??= new DnsMessage(initializeTransactionId: false);
+						pooledQuery.ReparseSpan(span, seg, null, null);
+						query = pooledQuery;
+					}
+					else
+					{
+						query = DnsMessageBase.CreateByFlag(seg, TsigKeySelector, null);
+					}
 				}
 
 				query.RawPacketBytes = queryPackage.PayloadMemory;
@@ -566,6 +594,11 @@ namespace ARSoft.Tools.Net.Dns
 			}
 			catch (Exception e)
 			{
+				if (pooledQuery != null)
+				{
+					pooledQuery.ResetForPool();
+					t_pooledQuery = pooledQuery;
+				}
 				queryPackage.ReturnPooledBuffer();
 				refCount?.Decrement();
 				OnExceptionThrownAsync(new Exception("Error parsing dns query", e));
@@ -578,12 +611,24 @@ namespace ARSoft.Tools.Net.Dns
 			QueryReceivedEventArgs? eventArgs = null;
 			DnsMessageBase? response = null;
 			DnsRawPackage? rawResponse = null;
+			byte[]? preEncodedBuffer = null;
+			int preEncodedLength = 0;
 			try
 			{
 				var handler = QueryReceived;
 				if (handler != null)
 				{
-					eventArgs = new QueryReceivedEventArgs(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
+					eventArgs = t_cachedEventArgs;
+					if (eventArgs != null)
+					{
+						t_cachedEventArgs = null;
+						eventArgs.Reset(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
+					}
+					else
+					{
+						eventArgs = new QueryReceivedEventArgs(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
+					}
+
 					var queryTask = handler.RaiseAsync(this, eventArgs);
 					if (!queryTask.IsCompletedSuccessfully)
 					{
@@ -592,7 +637,11 @@ namespace ARSoft.Tools.Net.Dns
 					}
 				}
 
-				if (eventArgs?.RawResponsePackage != null)
+				if (eventArgs != null && eventArgs.TryDetachPreEncodedBuffer(out preEncodedBuffer, out preEncodedLength))
+				{
+					// Detached raw buffer directly; avoids allocating or materializing DnsRawPackage.
+				}
+				else if (eventArgs?.RawResponsePackage != null)
 				{
 					rawResponse = eventArgs.RawResponsePackage;
 				}
@@ -606,10 +655,54 @@ namespace ARSoft.Tools.Net.Dns
 				OnExceptionThrownAsync(ex);
 				response = query.CreateFailureResponse();
 				rawResponse = null;
+				preEncodedBuffer = null;
 			}
 
-			return SendResponseAndCleanupValueTaskAsync(
+			if (preEncodedBuffer != null
+				&& preEncodedLength <= connection.Transport.DefaultAllowedResponseSize
+				&& batchSession != null
+				&& batchSession.TryEnqueueSendBuffer(connection.RemoteEndPoint!, preEncodedBuffer, preEncodedLength))
+			{
+				RecycleSyncObjects(query, pooledQuery, eventArgs, response: null);
+				queryPackage.ReturnPooledBuffer();
+				refCount?.Decrement();
+				return ValueTask.CompletedTask;
+			}
+
+			if (preEncodedBuffer != null)
+			{
+				eventArgs!.SetPreEncodedResponse(preEncodedBuffer, preEncodedLength, isPooledBuffer: true);
+				rawResponse = eventArgs.RawResponsePackage;
+			}
+
+			var resultVt = SendResponseAndCleanupValueTaskAsync(
 				connection, vtConn, queryPackage, query, tsigMac, response, rawResponse, refCount, batchSession, token);
+
+			if (resultVt.IsCompletedSuccessfully)
+			{
+				RecycleSyncObjects(query, pooledQuery, eventArgs, response);
+			}
+
+			return resultVt;
+		}
+
+		private static void RecycleSyncObjects(
+			DnsMessageBase query,
+			DnsMessage? pooledQuery,
+			QueryReceivedEventArgs? eventArgs,
+			DnsMessageBase? response)
+		{
+			if (eventArgs != null)
+			{
+				eventArgs.Reset(null!, default, null!);
+				t_cachedEventArgs = eventArgs;
+			}
+
+			if (pooledQuery != null && !ReferenceEquals(response, query) && query.TSigOptions == null)
+			{
+				pooledQuery.ResetForPool();
+				t_pooledQuery = pooledQuery;
+			}
 		}
 
 		private ValueTask SendResponseAndCleanupValueTaskAsync(

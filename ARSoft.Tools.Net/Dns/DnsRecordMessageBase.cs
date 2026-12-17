@@ -58,6 +58,28 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 		_questions.EnsureCapacity(capacity);
 		return _questions;
 	}
+
+	internal override bool TryReuseSingleQuestion(ReadOnlySpan<byte> span, ref int currentPosition)
+	{
+		if (_questions is not { Count: 1 } qs)
+			return false;
+
+		var name = DnsMessageBase.ParseDomainName(span, ref currentPosition);
+		var recordType = (RecordType) DnsMessageBase.ParseUShort(span, ref currentPosition);
+		var recordClass = (RecordClass) DnsMessageBase.ParseUShort(span, ref currentPosition);
+		qs[0].Reset(name, recordType, recordClass);
+		return true;
+	}
+
+	internal override void ClearSectionsForPool(bool keepQuestionSlot)
+	{
+		if (_answerRecords != null && _answerRecords.Count > 0)
+			_answerRecords.Clear();
+		if (_authorityRecords != null && _authorityRecords.Count > 0)
+			_authorityRecords.Clear();
+		if (!keepQuestionSlot && _questions != null && _questions.Count > 0)
+			_questions.Clear();
+	}
 	/// <summary>
 	///   Gets or sets the Operation Code (OPCODE)
 	/// </summary>
