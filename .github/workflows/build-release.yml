@@ -18,14 +18,19 @@ on:
 
 jobs:
   test:
-    name: Run Tests
-    runs-on: ubuntu-latest
+    name: Run Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
     - name: Checkout Code
       uses: actions/checkout@v4
 
     - name: Install libmsquic for QUIC support
+      if: runner.os == 'Linux'
       run: |
         if ! ldconfig -p | grep -q libmsquic; then
           source /etc/os-release
@@ -53,19 +58,24 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: test-results
+        name: test-results-${{ matrix.os }}
         path: ARSoft.Tools.Net.Tests/TestResults/*.trx
         if-no-files-found: ignore
 
   benchmark:
-    name: Run BenchmarkDotNet
-    runs-on: ubuntu-latest
+    name: Run BenchmarkDotNet (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
     - name: Checkout Code
       uses: actions/checkout@v4
 
     - name: Install libmsquic for QUIC support
+      if: runner.os == 'Linux'
       run: |
         if ! ldconfig -p | grep -q libmsquic; then
           source /etc/os-release
@@ -82,6 +92,7 @@ jobs:
         dotnet-version: '11.0.x'
 
     - name: Restore benchmark dependencies
+      shell: bash
       run: |
         dotnet restore ARSoft.Tools.Net.Benchmarks.Baseline/ARSoft.Tools.Net.Benchmarks.Baseline.csproj
         dotnet restore ARSoft.Tools.Net.Benchmarks/ARSoft.Tools.Net.Benchmarks.csproj
@@ -95,8 +106,9 @@ jobs:
 
     - name: Publish Benchmark Summary
       if: always()
+      shell: bash
       run: |
-        echo "## BenchmarkDotNet Results (.NET 11 — Default 3.6.1 vs Optimized fork2)" >> "$GITHUB_STEP_SUMMARY"
+        echo "## BenchmarkDotNet Results (.NET 11, ${{ matrix.os }} — Default 3.6.1 vs Optimized fork2)" >> "$GITHUB_STEP_SUMMARY"
         for f in benchmark-results/results/*-report-github.md; do
           if [ -f "$f" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -109,7 +121,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: benchmark-results
+        name: benchmark-results-${{ matrix.os }}
         path: benchmark-results
         if-no-files-found: ignore
 
