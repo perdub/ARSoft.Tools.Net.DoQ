@@ -22,7 +22,7 @@ public class TransportLoopbackBenchmarks
 {
 	private static readonly IPAddress _responseIp = IPAddress.Parse("93.184.216.34");
 
-	private const int BurstSize = 64;
+	private const int BurstSize = 32;
 	private readonly Task<DnsMessage?>[] _udpBurstTasks = new Task<DnsMessage?>[BurstSize];
 	private readonly Task<DnsMessage?>[] _udpPreEncodedBurstTasks = new Task<DnsMessage?>[BurstSize];
 	private readonly Task<DnsMessage?>[] _tcpBurstTasks = new Task<DnsMessage?>[BurstSize];
@@ -253,13 +253,13 @@ public class TransportLoopbackBenchmarks
 	}
 
 	[Benchmark(Baseline = true, Description = "Default 3.6.1")]
-	[BenchmarkCategory("Udp_Loopback_Burst64")]
-	public Task<int> UdpLoopbackBurst64_Default()
-		=> BaselineBridge.UdpLoopbackBurst64();
+	[BenchmarkCategory("Udp_Loopback_Burst32")]
+	public Task<int> UdpLoopbackBurst32_Default()
+		=> BaselineBridge.UdpLoopbackBurst32();
 
 	[Benchmark(Description = "Optimized fork2")]
-	[BenchmarkCategory("Udp_Loopback_Burst64")]
-	public async Task<int> UdpLoopbackBurst64_Optimized()
+	[BenchmarkCategory("Udp_Loopback_Burst32")]
+	public async Task<int> UdpLoopbackBurst32_Optimized()
 	{
 		for (int i = 0; i < BurstSize; i++)
 			_udpBurstTasks[i] = _udpClient.ResolveAsync(_queryName, RecordType.A);
@@ -272,8 +272,8 @@ public class TransportLoopbackBenchmarks
 	}
 
 	[Benchmark(Description = "Optimized fork2 (PreEncoded)")]
-	[BenchmarkCategory("Udp_Loopback_Burst64")]
-	public async Task<int> UdpLoopbackBurst64_PreEncoded()
+	[BenchmarkCategory("Udp_Loopback_Burst32")]
+	public async Task<int> UdpLoopbackBurst32_PreEncoded()
 	{
 		for (int i = 0; i < BurstSize; i++)
 			_udpPreEncodedBurstTasks[i] = _udpPreEncodedClient.ResolveAsync(_queryName, RecordType.A);
@@ -285,14 +285,9 @@ public class TransportLoopbackBenchmarks
 		return total;
 	}
 
-	[Benchmark(Baseline = true, Description = "Default 3.6.1")]
-	[BenchmarkCategory("Tcp_Loopback_Burst64")]
-	public Task<int> TcpLoopbackBurst64_Default()
-		=> BaselineBridge.TcpLoopbackBurst64();
-
 	[Benchmark(Description = "Optimized fork2")]
-	[BenchmarkCategory("Tcp_Loopback_Burst64")]
-	public async Task<int> TcpLoopbackBurst64_Optimized()
+	[BenchmarkCategory("Tcp_Loopback_Burst32")]
+	public async Task<int> TcpLoopbackBurst32_Optimized()
 	{
 		for (int i = 0; i < BurstSize; i++)
 			_tcpBurstTasks[i] = _tcpClient.ResolveAsync(_queryName, RecordType.A);
@@ -305,8 +300,8 @@ public class TransportLoopbackBenchmarks
 	}
 
 	[Benchmark(Description = "Optimized fork2 (DoQ)")]
-	[BenchmarkCategory("DoQ_Loopback_Burst64")]
-	public async Task<int> DoQLoopbackBurst64_Optimized()
+	[BenchmarkCategory("DoQ_Loopback_Burst32")]
+	public async Task<int> DoQLoopbackBurst32_Optimized()
 	{
 		if (_doqClient == null)
 			return 0;

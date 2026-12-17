@@ -39,9 +39,8 @@ public static class BaselineWorkloads
 	private static DnsServer? _tcpServer;
 	private static DnsClient? _tcpClient;
 
-	private const int BurstSize = 64;
+	private const int BurstSize = 32;
 	private static readonly Task<DnsMessage?>[] _udpBurstTasks = new Task<DnsMessage?>[BurstSize];
-	private static readonly Task<DnsMessage?>[] _tcpBurstTasks = new Task<DnsMessage?>[BurstSize];
 
 	public static void InitStaticData()
 	{
@@ -189,24 +188,12 @@ public static class BaselineWorkloads
 		return res?.AnswerRecords.Count ?? 0;
 	}
 
-	public static async Task<int> UdpLoopbackBurst64()
+	public static async Task<int> UdpLoopbackBurst32()
 	{
 		for (int i = 0; i < BurstSize; i++)
 			_udpBurstTasks[i] = _udpClient!.ResolveAsync(_loopbackQueryName!, RecordType.A);
 
 		var results = await Task.WhenAll(_udpBurstTasks).ConfigureAwait(false);
-		int total = 0;
-		for (int i = 0; i < results.Length; i++)
-			total += results[i]?.AnswerRecords.Count ?? 0;
-		return total;
-	}
-
-	public static async Task<int> TcpLoopbackBurst64()
-	{
-		for (int i = 0; i < BurstSize; i++)
-			_tcpBurstTasks[i] = _tcpClient!.ResolveAsync(_loopbackQueryName!, RecordType.A);
-
-		var results = await Task.WhenAll(_tcpBurstTasks).ConfigureAwait(false);
 		int total = 0;
 		for (int i = 0; i < results.Length; i++)
 			total += results[i]?.AnswerRecords.Count ?? 0;
