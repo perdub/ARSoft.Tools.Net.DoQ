@@ -18,6 +18,7 @@
 
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 
@@ -33,7 +34,16 @@ namespace ARSoft.Tools.Net.Dns
 		/// </summary>
 		public const int DEFAULT_PORT = 53;
 
+		private const int MaxPooledPerEndpoint = 64;
 		private readonly int _port;
+		private readonly ConcurrentDictionary<(IPAddress Destination, IPAddress Local), EndpointPool> _pool = new();
+		private int _disposed;
+
+		private sealed class EndpointPool
+		{
+			public readonly ConcurrentQueue<UdpClientConnection> Queue = new();
+			public int Count;
+		}
 
 		/// <summary>
 		///   The maximum allowed size of queries in bytes
@@ -53,7 +63,7 @@ namespace ARSoft.Tools.Net.Dns
 		/// <summary>
 		///   Returns a value indicating if the transport supports pooled connections
 		/// </summary>
-		public bool SupportsPooledConnections => false;
+		public bool SupportsPooledConnections => true;
 
 		/// <summary>
 		///   Creates a new instance of the UdpClientTransport
@@ -82,7 +92,7 @@ namespace ARSoft.Tools.Net.Dns
 
 		private ValueTask<IClientConnection?> ConnectInternalAsync(DnsClientEndpointInfo endpointInfo, int queryTimeout, CancellationToken token)
 		{
-			if (token.IsCancellationRequested)
+			if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
 				return new ValueTask<IClientConnection?>(result: null);
 
 			Socket socket = new Socket(endpointInfo.LocalAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
@@ -111,38 +121,109 @@ namespace ARSoft.Tools.Net.Dns
 		/// <param name="token"> The token to monitor cancellation requests </param>
 		/// <returns>A pooled connection or null, if no connection to the specified endpoint exists in the pool</returns>
 		Task<IClientConnection?> IClientTransport.GetPooledConnectionAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
-		{
-			throw new NotSupportedException();
-		}
+			=> GetPooledConnectionInternalAsync(endpointInfo, token).AsTask();
 
 		ValueTask<IClientConnection?> IValueTaskClientTransport.GetPooledConnectionValueTaskAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
+			=> GetPooledConnectionInternalAsync(endpointInfo, token);
+
+		private ValueTask<IClientConnection?> GetPooledConnectionInternalAsync(DnsClientEndpointInfo endpointInfo, CancellationToken token)
 		{
-			throw new NotSupportedException();
+			if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+				return new ValueTask<IClientConnection?>(result: null);
+
+			var key = (endpointInfo.DestinationAddress, endpointInfo.LocalAddress);
+			if (_pool.TryGetValue(key, out var bucket))
+			{
+				while (bucket.Queue.TryDequeue(out var conn))
+				{
+					Interlocked.Decrement(ref bucket.Count);
+					if (conn.TryPrepareForReuse())
+						return new ValueTask<IClientConnection?>(conn);
+
+					conn.DestroySocket();
+				}
+			}
+
+			return new ValueTask<IClientConnection?>(result: null);
+		}
+
+		private void ReturnConnection(UdpClientConnection conn, (IPAddress Destination, IPAddress Local) key)
+		{
+			if (Volatile.Read(ref _disposed) != 0)
+			{
+				conn.DestroySocket();
+				return;
+			}
+
+			var bucket = _pool.GetOrAdd(key, static _ => new EndpointPool());
+			if (Volatile.Read(ref bucket.Count) >= MaxPooledPerEndpoint)
+			{
+				conn.DestroySocket();
+				return;
+			}
+
+			Interlocked.Increment(ref bucket.Count);
+			bucket.Queue.Enqueue(conn);
 		}
 
 		void IDisposable.Dispose()
 		{
+			if (Interlocked.Exchange(ref _disposed, 1) == 0)
+			{
+				foreach (var bucket in _pool.Values)
+				{
+					while (bucket.Queue.TryDequeue(out var conn))
+					{
+						Interlocked.Decrement(ref bucket.Count);
+						conn.DestroySocket();
+					}
+				}
+				_pool.Clear();
+			}
 			GC.SuppressFinalize(this);
 		}
 
-		private class UdpClientConnection : IClientConnection, IValueTaskClientConnection
+		private class UdpClientConnection : IClientConnection, IPooledReconnectHint, IValueTaskClientConnection
 		{
+			private static readonly byte[] s_emptyHeaderBuffer = new byte[DnsRawPackage.LENGTH_HEADER_LENGTH];
 			private readonly UdpClientTransport _transport;
-			private readonly DnsClientEndpointInfo _endpointInfo;
+			private readonly (IPAddress Destination, IPAddress Local) _poolKey;
 			private readonly Socket _socket;
 			private readonly IPEndPoint _remoteEndPoint;
 			private readonly IPEndPoint _localEndPoint;
 			private readonly int _queryTimeout;
+			private readonly DnsReceivedRawPackage _receivedPackage;
 			private CancellationTokenSource? _timeoutCts;
+			private int _disposedState;
+
+			public bool ShouldReconnectOnFailure => true;
 
 			public UdpClientConnection(UdpClientTransport transport, DnsClientEndpointInfo endpointInfo, Socket socket, int queryTimeout)
 			{
 				_transport = transport;
-				_endpointInfo = endpointInfo;
+				_poolKey = (endpointInfo.DestinationAddress, endpointInfo.LocalAddress);
 				_socket = socket;
 				_remoteEndPoint = (IPEndPoint) socket.RemoteEndPoint!;
 				_localEndPoint = (IPEndPoint) socket.LocalEndPoint!;
 				_queryTimeout = queryTimeout;
+				_receivedPackage = new DnsReceivedRawPackage(s_emptyHeaderBuffer, 0, _remoteEndPoint, _localEndPoint, isPooled: false);
+			}
+
+			internal bool TryPrepareForReuse()
+			{
+				try
+				{
+					if (_socket.Available > 0)
+						return false;
+				}
+				catch
+				{
+					return false;
+				}
+
+				IsFaulty = false;
+				Volatile.Write(ref _disposedState, 0);
+				return true;
 			}
 
 			public IClientTransport Transport => _transport;
@@ -157,7 +238,7 @@ namespace ARSoft.Tools.Net.Dns
 					var sendVt = _socket.SendAsync(package.PayloadMemory, SocketFlags.None, token);
 					int sentBytes = sendVt.IsCompletedSuccessfully
 						? sendVt.Result
-						: await sendVt.WithTimeout(_queryTimeout, token);
+						: await sendVt.ConfigureAwait(false);
 
 					if (sentBytes < package.Length)
 					{
@@ -217,7 +298,8 @@ namespace ARSoft.Tools.Net.Dns
 
 					BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) length);
 
-					return new DnsReceivedRawPackage(buffer, length, _remoteEndPoint, _localEndPoint, isPooled: true);
+					_receivedPackage.ResetPooled(buffer, length, _remoteEndPoint, _localEndPoint);
+					return _receivedPackage;
 				}
 				catch
 				{
@@ -282,6 +364,30 @@ namespace ARSoft.Tools.Net.Dns
 			}
 
 			public void Dispose()
+			{
+				if (Interlocked.Exchange(ref _disposedState, 1) != 0)
+					return;
+
+				if (!IsFaulty && Volatile.Read(ref _transport._disposed) == 0)
+				{
+					try
+					{
+						if (_socket.Available == 0)
+						{
+							_transport.ReturnConnection(this, _poolKey);
+							return;
+						}
+					}
+					catch
+					{
+						// Socket unhealthy; fall through and destroy
+					}
+				}
+
+				DestroySocket();
+			}
+
+			internal void DestroySocket()
 			{
 				_timeoutCts?.Dispose();
 				_socket.TryDispose();
