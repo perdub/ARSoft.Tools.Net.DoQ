@@ -37,6 +37,17 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	private protected DnsRecordMessageBase(bool initializeTransactionId)
 		: base(initializeTransactionId) { }
 
+	private List<DnsQuestion>? _questions;
+	private List<DnsRecordBase>? _answerRecords;
+	private List<DnsRecordBase>? _authorityRecords;
+
+	internal int QuestionCount => _questions?.Count ?? 0;
+	internal int AnswerRecordCount => _answerRecords?.Count ?? 0;
+	internal int AuthorityRecordCount => _authorityRecords?.Count ?? 0;
+	internal List<DnsQuestion>? RawQuestions => _questions;
+	internal List<DnsRecordBase>? RawAnswerRecords => _answerRecords;
+	internal List<DnsRecordBase>? RawAuthorityRecords => _authorityRecords;
+
 	internal override List<DnsQuestion>? ReuseQuestionList => Questions;
 	/// <summary>
 	///   Gets or sets the Operation Code (OPCODE)
@@ -50,17 +61,29 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	/// <summary>
 	///   Gets or sets the entries in the question section
 	/// </summary>
-	public List<DnsQuestion> Questions { get; set; } = new();
+	public List<DnsQuestion> Questions
+	{
+		get => _questions ??= new();
+		set => _questions = value;
+	}
 
 	/// <summary>
 	///   Gets or sets the entries in the answer records section
 	/// </summary>
-	public List<DnsRecordBase> AnswerRecords { get; set; } = new();
+	public List<DnsRecordBase> AnswerRecords
+	{
+		get => _answerRecords ??= new();
+		set => _answerRecords = value;
+	}
 
 	/// <summary>
 	///   Gets or sets the entries in the authority records section
 	/// </summary>
-	public List<DnsRecordBase> AuthorityRecords { get; set; } = new();
+	public List<DnsRecordBase> AuthorityRecords
+	{
+		get => _authorityRecords ??= new();
+		set => _authorityRecords = value;
+	}
 
 	protected override void ParseAnswerSection(IList<byte> data, ref int currentPosition, int recordCount)
 	{
@@ -109,73 +132,96 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	protected override int GetSectionsMaxLength()
 	{
 		int total = 12;
-		for (int i = 0; i < Questions.Count; i++)
-			total += Questions[i].MaximumLength;
-		for (int i = 0; i < AnswerRecords.Count; i++)
-			total += AnswerRecords[i].MaximumLength;
-		for (int i = 0; i < AuthorityRecords.Count; i++)
-			total += AuthorityRecords[i].MaximumLength;
-		for (int i = 0; i < AdditionalRecords.Count; i++)
-			total += AdditionalRecords[i].MaximumLength;
+		if (_questions != null)
+		{
+			for (int i = 0; i < _questions.Count; i++)
+				total += _questions[i].MaximumLength;
+		}
+		if (_answerRecords != null)
+		{
+			for (int i = 0; i < _answerRecords.Count; i++)
+				total += _answerRecords[i].MaximumLength;
+		}
+		if (_authorityRecords != null)
+		{
+			for (int i = 0; i < _authorityRecords.Count; i++)
+				total += _authorityRecords[i].MaximumLength;
+		}
+		var add = RawAdditionalRecords;
+		if (add != null)
+		{
+			for (int i = 0; i < add.Count; i++)
+				total += add[i].MaximumLength;
+		}
 		return total;
 	}
 
 	protected override void EncodeSections(IList<byte> messageData, ref int currentPosition, Dictionary<DomainName, ushort> domainNames)
 	{
-		EncodeUShort(messageData, ref currentPosition, (ushort) Questions.Count);
-		EncodeUShort(messageData, ref currentPosition, (ushort) AnswerRecords.Count);
-		EncodeUShort(messageData, ref currentPosition, (ushort) AuthorityRecords.Count);
-		EncodeUShort(messageData, ref currentPosition, (ushort) AdditionalRecords.Count);
+		EncodeUShort(messageData, ref currentPosition, (ushort) QuestionCount);
+		EncodeUShort(messageData, ref currentPosition, (ushort) AnswerRecordCount);
+		EncodeUShort(messageData, ref currentPosition, (ushort) AuthorityRecordCount);
+		EncodeUShort(messageData, ref currentPosition, (ushort) AdditionalRecordCount);
 
-		for (int i = 0; i < Questions.Count; i++)
+		if (_questions != null)
 		{
-			Questions[i].Encode(messageData, ref currentPosition, domainNames);
+			for (int i = 0; i < _questions.Count; i++)
+				_questions[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		for (int i = 0; i < AnswerRecords.Count; i++)
+		if (_answerRecords != null)
 		{
-			AnswerRecords[i].Encode(messageData, ref currentPosition, domainNames);
+			for (int i = 0; i < _answerRecords.Count; i++)
+				_answerRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		for (int i = 0; i < AuthorityRecords.Count; i++)
+		if (_authorityRecords != null)
 		{
-			AuthorityRecords[i].Encode(messageData, ref currentPosition, domainNames);
+			for (int i = 0; i < _authorityRecords.Count; i++)
+				_authorityRecords[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 
-		for (int i = 0; i < AdditionalRecords.Count; i++)
+		var add = RawAdditionalRecords;
+		if (add != null)
 		{
-			AdditionalRecords[i].Encode(messageData, ref currentPosition, domainNames);
+			for (int i = 0; i < add.Count; i++)
+				add[i].Encode(messageData, ref currentPosition, domainNames);
 		}
 	}
 
 	internal override bool TryEncodeSectionsSpan(byte[] buffer, int messageOffset, int messageLength, ref int currentPosition, Dictionary<DomainName, ushort> domainNames)
 	{
 		var span = buffer.AsSpan(messageOffset, messageLength);
-		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition, 2), (ushort) Questions.Count);
-		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 2, 2), (ushort) AnswerRecords.Count);
-		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 4, 2), (ushort) AuthorityRecords.Count);
-		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 6, 2), (ushort) AdditionalRecords.Count);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition, 2), (ushort) QuestionCount);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 2, 2), (ushort) AnswerRecordCount);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 4, 2), (ushort) AuthorityRecordCount);
+		BinaryPrimitives.WriteUInt16BigEndian(span.Slice(currentPosition + 6, 2), (ushort) AdditionalRecordCount);
 		currentPosition += 8;
 
-		for (int i = 0; i < Questions.Count; i++)
+		if (_questions != null)
 		{
-			Questions[i].Encode(span, ref currentPosition, domainNames);
+			for (int i = 0; i < _questions.Count; i++)
+				_questions[i].Encode(span, ref currentPosition, domainNames);
 		}
 
 		IList<byte>? lazyBoxed = null;
-		for (int i = 0; i < AnswerRecords.Count; i++)
+		if (_answerRecords != null)
 		{
-			AnswerRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+			for (int i = 0; i < _answerRecords.Count; i++)
+				_answerRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
 		}
 
-		for (int i = 0; i < AuthorityRecords.Count; i++)
+		if (_authorityRecords != null)
 		{
-			AuthorityRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+			for (int i = 0; i < _authorityRecords.Count; i++)
+				_authorityRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
 		}
 
-		for (int i = 0; i < AdditionalRecords.Count; i++)
+		var add = RawAdditionalRecords;
+		if (add != null)
 		{
-			AdditionalRecords[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
+			for (int i = 0; i < add.Count; i++)
+				add[i].EncodeSpan(buffer, messageOffset, messageLength, ref currentPosition, domainNames, false, ref lazyBoxed);
 		}
 
 		return true;
@@ -191,10 +237,10 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 
 		if (response.ReturnCode is ReturnCode.NoError or ReturnCode.NxDomain)
 		{
-			if ((Questions.Count != response.Questions.Count))
+			if (QuestionCount != response.QuestionCount)
 				return false;
 
-			for (var j = 0; j < Questions.Count; j++)
+			for (var j = 0; j < QuestionCount; j++)
 			{
 				var queryQuestion = Questions[j];
 				var responseQuestion = response.Questions[j];
@@ -213,15 +259,18 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 
 	protected internal override void Add0x20Bits()
 	{
-		Questions = Questions.Select(q => new DnsQuestion(q.Name.Add0x20Bits(), q.RecordType, q.RecordClass)).ToList();
+		if (QuestionCount > 0)
+			Questions = Questions.Select(q => new DnsQuestion(q.Name.Add0x20Bits(), q.RecordType, q.RecordClass)).ToList();
 	}
 
 	protected internal override void AddSubsequentResponse(DnsMessageBase response)
 	{
-		AnswerRecords.AddRange(((DnsRecordMessageBase) response).AnswerRecords);
+		var other = ((DnsRecordMessageBase) response).RawAnswerRecords;
+		if (other is { Count: > 0 })
+			AnswerRecords.AddRange(other);
 	}
 
-	protected internal override bool AllowMultipleResponses => IsQuery == false && (Questions.Count == 0 || Questions[0].RecordType is RecordType.Axfr or RecordType.Ixfr);
+	protected internal override bool AllowMultipleResponses => IsQuery == false && (QuestionCount == 0 || Questions[0].RecordType is RecordType.Axfr or RecordType.Ixfr);
 
 	protected internal override IEnumerable<DnsMessageBase> SplitResponse() => new SplitResponseEnumerable(this);
 

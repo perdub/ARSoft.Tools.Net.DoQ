@@ -275,9 +275,9 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			var vtConn = connection as IValueTaskServerConnection;
 
+			DnsMessageBase? query = null;
 			try
 			{
-				DnsMessageBase query;
 				byte[]? tsigMac;
 				try
 				{
@@ -289,30 +289,40 @@ namespace ARSoft.Tools.Net.Dns
 					{
 						query = DnsMessageBase.CreateByFlag(queryPackage.ToArraySegment(false), TsigKeySelector, null);
 					}
+					query.RawPacketBytes = queryPackage.PayloadMemory;
 					tsigMac = query.TSigOptions?.Mac;
 				}
 				catch (Exception e)
 				{
 					throw new Exception("Error parsing dns query", e);
 				}
-				finally
-				{
-					queryPackage.ReturnPooledBuffer();
-				}
 
-				DnsMessageBase response;
+				DnsMessageBase? response;
+				DnsRawPackage? rawResponse;
 				try
 				{
-					response = await ProcessMessageAsync(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
+					(response, rawResponse) = await ProcessMessageAsync(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
 				}
 				catch (Exception ex)
 				{
 					OnExceptionThrownAsync(ex);
 
 					response = query.CreateFailureResponse();
+					rawResponse = null;
 				}
 
-				var responsePackage = response.Encode(tsigMac, false, out var newTsigMac);
+				DnsRawPackage responsePackage;
+				byte[]? newTsigMac = null;
+				if (rawResponse != null)
+				{
+					responsePackage = rawResponse;
+				}
+				else
+				{
+					var msg = response ?? query.CreateFailureResponse();
+					responsePackage = msg.Encode(tsigMac, false, out newTsigMac);
+					response = msg;
+				}
 
 				if (responsePackage.Length <= connection.Transport.DefaultAllowedResponseSize)
 				{
@@ -330,7 +340,7 @@ namespace ARSoft.Tools.Net.Dns
 				}
 				else
 				{
-					if (response.AllowMultipleResponses && connection.Transport.SupportsMultipleResponses)
+					if (response != null && response.AllowMultipleResponses && connection.Transport.SupportsMultipleResponses)
 					{
 						responsePackage.ReturnPooledBuffer();
 						var isSubSequentResponse = false;
@@ -371,9 +381,9 @@ namespace ARSoft.Tools.Net.Dns
 							while (responsePackage.Length > maxLength)
 							{
 								// First step: remove data from additional records except the opt record
-								if ((message.IsEDnsEnabled && (message.AdditionalRecords.Count > 1)) || (!message.IsEDnsEnabled && (message.AdditionalRecords.Count > 0)))
+								if ((message.IsEDnsEnabled && (message.AdditionalRecordCount > 1)) || (!message.IsEDnsEnabled && (message.AdditionalRecordCount > 0)))
 								{
-									for (var i = message.AdditionalRecords.Count - 1; i >= 0; i--)
+									for (var i = message.AdditionalRecordCount - 1; i >= 0; i--)
 									{
 										if (message.AdditionalRecords[i].RecordType != RecordType.Opt)
 										{
@@ -387,9 +397,9 @@ namespace ARSoft.Tools.Net.Dns
 								}
 
 								var savedLength = 0;
-								if (message.AuthorityRecords.Count > 0)
+								if (message.AuthorityRecordCount > 0)
 								{
-									for (var i = message.AuthorityRecords.Count - 1; i >= 0; i--)
+									for (var i = message.AuthorityRecordCount - 1; i >= 0; i--)
 									{
 										savedLength += message.AuthorityRecords[i].MaximumLength;
 										message.AuthorityRecords.RemoveAt(i);
@@ -407,9 +417,9 @@ namespace ARSoft.Tools.Net.Dns
 									continue;
 								}
 
-								if (message.AnswerRecords.Count > 0)
+								if (message.AnswerRecordCount > 0)
 								{
-									for (var i = message.AnswerRecords.Count - 1; i >= 0; i--)
+									for (var i = message.AnswerRecordCount - 1; i >= 0; i--)
 									{
 										savedLength += message.AnswerRecords[i].MaximumLength;
 										message.AnswerRecords.RemoveAt(i);
@@ -427,9 +437,9 @@ namespace ARSoft.Tools.Net.Dns
 									continue;
 								}
 
-								if (message.Questions.Count > 0)
+								if (message.QuestionCount > 0)
 								{
-									for (var i = message.Questions.Count - 1; i >= 0; i--)
+									for (var i = message.QuestionCount - 1; i >= 0; i--)
 									{
 										savedLength += message.Questions[i].MaximumLength;
 										message.Questions.RemoveAt(i);
@@ -493,12 +503,14 @@ namespace ARSoft.Tools.Net.Dns
 			}
 			finally
 			{
+				if (query != null)
+					query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
 				queryPackage.ReturnPooledBuffer();
 				refCount?.Decrement();
 			}
 		}
 
-		private async ValueTask<DnsMessageBase> ProcessMessageAsync(DnsMessageBase query, TransportProtocol transportProtocol, IPEndPoint remoteEndpoint)
+		private async ValueTask<(DnsMessageBase? Message, DnsRawPackage? RawResponse)> ProcessMessageAsync(DnsMessageBase query, TransportProtocol transportProtocol, IPEndPoint remoteEndpoint)
 		{
 			if (query.TSigOptions != null)
 			{
@@ -514,7 +526,7 @@ namespace ARSoft.Tools.Net.Dns
 						InvalidSignedMessageReceived.RaiseAsync(this, new InvalidSignedMessageEventArgs(query, transportProtocol, remoteEndpoint));
 #pragma warning restore 4014
 
-						return response;
+						return (response, null);
 					}
 
 					case ReturnCode.BadKey:
@@ -529,7 +541,7 @@ namespace ARSoft.Tools.Net.Dns
 						InvalidSignedMessageReceived.RaiseAsync(this, new InvalidSignedMessageEventArgs(query, transportProtocol, remoteEndpoint));
 #pragma warning restore 4014
 
-						return response;
+						return (response, null);
 					}
 
 					case ReturnCode.BadTime:
@@ -546,14 +558,17 @@ namespace ARSoft.Tools.Net.Dns
 						InvalidSignedMessageReceived.RaiseAsync(this, new InvalidSignedMessageEventArgs(query, transportProtocol, remoteEndpoint));
 #pragma warning restore 4014
 
-						return response;
+						return (response, null);
 					}
 				}
 			}
 
 			QueryReceivedEventArgs eventArgs = new QueryReceivedEventArgs(query, transportProtocol, remoteEndpoint);
 			await QueryReceived.RaiseAsync(this, eventArgs);
-			return eventArgs.Response ?? query.CreateFailureResponse();
+			if (eventArgs.RawResponsePackage != null)
+				return (null, eventArgs.RawResponsePackage);
+
+			return (eventArgs.Response ?? query.CreateFailureResponse(), null);
 		}
 
 		private void OnExceptionThrownAsync(Exception e)

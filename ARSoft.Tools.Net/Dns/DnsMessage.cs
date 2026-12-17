@@ -176,7 +176,7 @@ namespace ARSoft.Tools.Net.Dns
 				IsDnsSecOk = IsDnsSecOk,
 			};
 
-			if (Questions.Count > 0)
+			if (QuestionCount > 0)
 			{
 				result.Questions.AddRange(Questions);
 			}
@@ -197,7 +197,7 @@ namespace ARSoft.Tools.Net.Dns
 			return msg;
 		}
 
-		internal override bool IsReliableSendingRequested => (Questions.Count > 0) && Questions[0].RecordType is RecordType.Axfr or RecordType.Ixfr or RecordType.Any or RecordType.SMimeA;
+		internal override bool IsReliableSendingRequested => (QuestionCount > 0) && Questions[0].RecordType is RecordType.Axfr or RecordType.Ixfr or RecordType.Any or RecordType.SMimeA;
 
 		internal override bool IsReliableResendingRequested => IsTruncated;
 
@@ -205,18 +205,18 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			if (isSubsequentResponseMessage)
 			{
-				return (AnswerRecords.Count > 0) && (AnswerRecords[^1].RecordType != RecordType.Soa);
+				return (AnswerRecordCount > 0) && (AnswerRecords[^1].RecordType != RecordType.Soa);
 			}
 
-			if (Questions.Count == 0)
+			if (QuestionCount == 0)
 				return false;
 
 			if ((Questions[0].RecordType != RecordType.Axfr) && (Questions[0].RecordType != RecordType.Ixfr))
 				return false;
 
-			return (AnswerRecords.Count > 0)
+			return (AnswerRecordCount > 0)
 			       && (AnswerRecords[0].RecordType == RecordType.Soa)
-			       && ((AnswerRecords.Count == 1) || (AnswerRecords[^1].RecordType != RecordType.Soa));
+			       && ((AnswerRecordCount == 1) || (AnswerRecords[^1].RecordType != RecordType.Soa));
 		}
 	}
 }

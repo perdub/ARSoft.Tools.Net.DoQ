@@ -17,6 +17,7 @@
 #endregion
 
 using System;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -52,6 +53,24 @@ namespace ARSoft.Tools.Net.Dns
 		///   The response, which should be sent to the client
 		/// </summary>
 		public DnsMessageBase? Response { get; set; }
+
+		internal DnsRawPackage? RawResponsePackage { get; private set; }
+
+		/// <summary>
+		///   Attaches a pre-encoded DNS wire response buffer (starting at offset <see cref="DnsRawPackage.LENGTH_HEADER_LENGTH" />) to skip <see cref="DnsMessageBase" /> encoding
+		/// </summary>
+		public void SetPreEncodedResponse(byte[] bufferWithLengthHeader, int payloadLength, bool isPooledBuffer = true)
+		{
+			ArgumentNullException.ThrowIfNull(bufferWithLengthHeader);
+			if (payloadLength < 12 || DnsRawPackage.LENGTH_HEADER_LENGTH + payloadLength > bufferWithLengthHeader.Length)
+				throw new ArgumentOutOfRangeException(nameof(payloadLength));
+
+			BinaryPrimitives.WriteUInt16BigEndian(bufferWithLengthHeader.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
+			RawResponsePackage = new DnsRawPackage(
+				new ArraySegment<byte>(bufferWithLengthHeader, 0, DnsRawPackage.LENGTH_HEADER_LENGTH + payloadLength),
+				payloadLength,
+				isPooledBuffer ? bufferWithLengthHeader : null);
+		}
 
 		public QueryReceivedEventArgs(DnsMessageBase query, TransportProtocol transportProtocol, IPEndPoint remoteEndpoint)
 		{

@@ -78,10 +78,24 @@ namespace ARSoft.Tools.Net.Dns
 
 		protected ushort Flags;
 
+		private List<DnsRecordBase>? _additionalRecords;
+
+		internal List<DnsRecordBase>? RawAdditionalRecords => _additionalRecords;
+		internal int AdditionalRecordCount => _additionalRecords?.Count ?? 0;
+
+		/// <summary>
+		///   Gets or sets the raw DNS packet wire bytes associated with the message while a server request is in progress
+		/// </summary>
+		public ReadOnlyMemory<byte> RawPacketBytes { get; internal set; }
+
 		/// <summary>
 		///   Gets or sets the entries in the additional records section
 		/// </summary>
-		public List<DnsRecordBase> AdditionalRecords { get; set; } = new();
+		public List<DnsRecordBase> AdditionalRecords
+		{
+			get => _additionalRecords ??= new();
+			set => _additionalRecords = value;
+		}
 
 		internal abstract bool IsReliableSendingRequested { get; }
 		internal abstract bool IsReliableResendingRequested { get; }
@@ -283,7 +297,7 @@ namespace ARSoft.Tools.Net.Dns
 		#region EDNS
 		private int FindOptRecordIndex()
 		{
-			var records = AdditionalRecords;
+			var records = _additionalRecords;
 			if (records == null)
 				return -1;
 
@@ -309,12 +323,12 @@ namespace ARSoft.Tools.Net.Dns
 					if (FindOptRecordIndex() < 0)
 						AdditionalRecords.Add(new OptRecord());
 				}
-				else
+				else if (_additionalRecords != null)
 				{
-					for (int i = AdditionalRecords.Count - 1; i >= 0; i--)
+					for (int i = _additionalRecords.Count - 1; i >= 0; i--)
 					{
-						if (AdditionalRecords[i].RecordType == RecordType.Opt)
-							AdditionalRecords.RemoveAt(i);
+						if (_additionalRecords[i].RecordType == RecordType.Opt)
+							_additionalRecords.RemoveAt(i);
 					}
 				}
 			}
@@ -472,10 +486,10 @@ namespace ARSoft.Tools.Net.Dns
 
 			ParseHeaderSpan(span, ref currentPosition, out int questionCount, out int answerRecordCount, out int authorityRecordCount, out int additionalRecordCount);
 
-			var targetQuestions = ReuseQuestionList;
-			if (targetQuestions != null)
+			if (questionCount > 0)
 			{
-				if (questionCount > 0)
+				var targetQuestions = ReuseQuestionList;
+				if (targetQuestions != null)
 				{
 					if (targetQuestions.Count > 0)
 						targetQuestions.Clear();
@@ -485,11 +499,11 @@ namespace ARSoft.Tools.Net.Dns
 						targetQuestions.Add(DnsQuestion.Parse(span, ref currentPosition));
 					}
 				}
-			}
-			else if (questionCount > 0)
-			{
-				dataList ??= segment!.Value;
-				ParseQuestionSection(dataList, ref currentPosition, questionCount);
+				else
+				{
+					dataList ??= segment!.Value;
+					ParseQuestionSection(dataList, ref currentPosition, questionCount);
+				}
 			}
 
 			if (answerRecordCount > 0)
@@ -504,19 +518,20 @@ namespace ARSoft.Tools.Net.Dns
 
 			if (additionalRecordCount > 0)
 			{
-				if (AdditionalRecords.Count > 0)
-					AdditionalRecords.Clear();
-				AdditionalRecords.EnsureCapacity(additionalRecordCount);
-				ParseRecordSectionIntoSpan(AdditionalRecords, span, ref currentPosition, additionalRecordCount, ref dataList, segment);
-				if (AdditionalRecords.Count > 0 && AdditionalRecords[^1].RecordType == RecordType.TSig)
+				var add = AdditionalRecords;
+				if (add.Count > 0)
+					add.Clear();
+				add.EnsureCapacity(additionalRecordCount);
+				ParseRecordSectionIntoSpan(add, span, ref currentPosition, additionalRecordCount, ref dataList, segment);
+				if (add.Count > 0 && add[^1].RecordType == RecordType.TSig)
 				{
 					dataList ??= segment!.Value;
 					ValidateTrailingTSig(dataList, tsigKeySelector, originalMac);
 				}
 			}
-			else if (AdditionalRecords.Count > 0)
+			else if (_additionalRecords != null && _additionalRecords.Count > 0)
 			{
-				AdditionalRecords.Clear();
+				_additionalRecords.Clear();
 			}
 		}
 
@@ -531,39 +546,40 @@ namespace ARSoft.Tools.Net.Dns
 			ParseAuthoritySection(data, ref currentPosition, authorityRecordCount);
 			if (additionalRecordCount > 0)
 			{
-				if (AdditionalRecords.Count > 0)
-					AdditionalRecords.Clear();
-				AdditionalRecords.EnsureCapacity(additionalRecordCount);
-				ParseRecordSectionInto(AdditionalRecords, data, ref currentPosition, additionalRecordCount);
+				var add = AdditionalRecords;
+				if (add.Count > 0)
+					add.Clear();
+				add.EnsureCapacity(additionalRecordCount);
+				ParseRecordSectionInto(add, data, ref currentPosition, additionalRecordCount);
 				ValidateTrailingTSig(data, tsigKeySelector, originalMac);
 			}
-			else if (AdditionalRecords.Count > 0)
+			else if (_additionalRecords != null && _additionalRecords.Count > 0)
 			{
-				AdditionalRecords.Clear();
+				_additionalRecords.Clear();
 			}
 		}
 
 		private void ValidateTrailingTSig(IList<byte> data, DnsServer.SelectTsigKey? tsigKeySelector, byte[]? originalMac)
 		{
-			if (AdditionalRecords.Count > 0)
+			if (_additionalRecords != null && _additionalRecords.Count > 0)
 			{
 				int tSigPos = -1;
-				for (int i = 0; i < AdditionalRecords.Count; i++)
+				for (int i = 0; i < _additionalRecords.Count; i++)
 				{
-					if (AdditionalRecords[i].RecordType == RecordType.TSig)
+					if (_additionalRecords[i].RecordType == RecordType.TSig)
 					{
 						tSigPos = i;
 						break;
 					}
 				}
 
-				if (tSigPos == (AdditionalRecords.Count - 1))
+				if (tSigPos == (_additionalRecords.Count - 1))
 				{
-					TSigOptions = (TSigRecord) AdditionalRecords[tSigPos];
+					TSigOptions = (TSigRecord) _additionalRecords[tSigPos];
 
-					AdditionalRecords.RemoveAt(tSigPos);
+					_additionalRecords.RemoveAt(tSigPos);
 
-					TSigOptions.ValidationResult = TSigOptions.ValidateTSig(data, AdditionalRecords.Count, tsigKeySelector, originalMac);
+					TSigOptions.ValidationResult = TSigOptions.ValidateTSig(data, _additionalRecords.Count, tsigKeySelector, originalMac);
 				}
 			}
 		}
