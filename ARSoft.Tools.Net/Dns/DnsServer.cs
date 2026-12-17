@@ -126,8 +126,69 @@ namespace ARSoft.Tools.Net.Dns
 		private async Task ConnectionLoopAsync(IServerTransport transport, CancellationToken token)
 		{
 			var vtTransport = transport as IValueTaskServerTransport;
+			using var batchSession = (transport as IBatchUdpServerTransport)?.CreateBatchSession();
+			var batch = batchSession != null ? new IServerConnection?[32] : null;
+
 			while (!token.IsCancellationRequested)
 			{
+				if (batchSession != null && batch != null)
+				{
+					int count = 0;
+					try
+					{
+						count = batchSession.DrainReady(batch);
+						if (count == 0)
+						{
+							var first = await vtTransport!.AcceptConnectionValueTaskAsync(token).ConfigureAwait(false);
+							if (first == null)
+								continue;
+
+							batch[0] = first;
+							count = 1 + batchSession.DrainReady(batch.AsSpan(1));
+						}
+					}
+					catch (OperationCanceledException) when (token.IsCancellationRequested)
+					{
+						break;
+					}
+					catch (ObjectDisposedException) when (token.IsCancellationRequested)
+					{
+						break;
+					}
+					catch
+					{
+						continue;
+					}
+
+					for (int i = 0; i < count; i++)
+					{
+						var conn = batch[i]!;
+						batch[i] = null;
+						var connVt = ProcessConnectionValueTaskAsync(conn, token, batchSession);
+						if (!connVt.IsCompletedSuccessfully)
+							_ = AwaitBackgroundValueTaskAsync(connVt);
+					}
+
+					var flushVt = batchSession.FlushAsync(token);
+					if (!flushVt.IsCompletedSuccessfully)
+					{
+						try
+						{
+							await flushVt.ConfigureAwait(false);
+						}
+						catch (OperationCanceledException) when (token.IsCancellationRequested)
+						{
+							break;
+						}
+						catch (Exception ex)
+						{
+							OnExceptionThrownAsync(ex);
+						}
+					}
+
+					continue;
+				}
+
 				IServerConnection? connection;
 				try
 				{
@@ -153,7 +214,9 @@ namespace ARSoft.Tools.Net.Dns
 
 				if (vtTransport != null)
 				{
-					_ = ProcessConnectionAsync(connection, token);
+					var connVt = ProcessConnectionValueTaskAsync(connection, token, batchSession: null);
+					if (!connVt.IsCompletedSuccessfully)
+						_ = AwaitBackgroundValueTaskAsync(connVt);
 				}
 				else
 				{
@@ -161,6 +224,195 @@ namespace ARSoft.Tools.Net.Dns
 					Task.Run(() => ProcessConnectionAsync(connection, token));
 #pragma warning restore CS4014
 				}
+			}
+		}
+
+		private async Task AwaitBackgroundValueTaskAsync(ValueTask vt)
+		{
+			try
+			{
+				await vt.ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+		}
+
+		private ValueTask ProcessConnectionValueTaskAsync(IServerConnection connection, CancellationToken token, IBatchServerSession? batchSession)
+		{
+			if (ClientConnected != null || connection is not IValueTaskServerConnection vtConn)
+				return new ValueTask(ProcessConnectionAsync(connection, token));
+
+			try
+			{
+				var initVt = vtConn.InitializeValueTaskAsync(token);
+				if (!initVt.IsCompletedSuccessfully)
+					return CompleteConnectionAfterInitAsync(connection, vtConn, initVt, token);
+
+				if (!initVt.Result)
+				{
+					connection.TryDispose();
+					return ValueTask.CompletedTask;
+				}
+
+				while (connection.CanRead)
+				{
+					var recvVt = vtConn.ReceiveValueTaskAsync(token);
+					if (!recvVt.IsCompletedSuccessfully)
+						return CompleteConnectionAfterReceiveAsync(connection, vtConn, recvVt, null, token);
+
+					var queryPackage = recvVt.Result;
+					if (queryPackage == null)
+						break;
+
+					if (!connection.CanRead)
+					{
+						var procVt = ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, batchSession, token);
+						if (!procVt.IsCompletedSuccessfully)
+							return CompleteConnectionDisposeAsync(procVt, connection);
+
+						connection.TryDispose();
+						return ValueTask.CompletedTask;
+					}
+
+					return CompleteMultiRequestConnectionAsync(connection, vtConn, queryPackage, token);
+				}
+
+				connection.TryDispose();
+				return ValueTask.CompletedTask;
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+				connection.TryDispose();
+				return ValueTask.CompletedTask;
+			}
+		}
+
+		private async ValueTask CompleteConnectionAfterInitAsync(IServerConnection connection, IValueTaskServerConnection vtConn, ValueTask<bool> initVt, CancellationToken token)
+		{
+			try
+			{
+				if (!await initVt.ConfigureAwait(false))
+					return;
+
+				await CompleteConnectionLoopAsync(connection, vtConn, null, token).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				connection.TryDispose();
+			}
+		}
+
+		private async ValueTask CompleteConnectionAfterReceiveAsync(IServerConnection connection, IValueTaskServerConnection vtConn, ValueTask<DnsReceivedRawPackage?> recvVt, RefCountDispose? refCount, CancellationToken token)
+		{
+			try
+			{
+				var queryPackage = await recvVt.ConfigureAwait(false);
+				if (queryPackage == null)
+					return;
+
+				if (!connection.CanRead && refCount == null)
+				{
+					await ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, null, token).ConfigureAwait(false);
+					return;
+				}
+
+				refCount ??= new RefCountDispose(connection);
+				refCount.Increment();
+#pragma warning disable CS4014
+				Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, refCount, null, token).AsTask());
+#pragma warning restore CS4014
+
+				await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				if (refCount != null)
+					refCount.Decrement();
+				else
+					connection.TryDispose();
+			}
+		}
+
+		private async ValueTask CompleteMultiRequestConnectionAsync(IServerConnection connection, IValueTaskServerConnection vtConn, DnsReceivedRawPackage firstPackage, CancellationToken token)
+		{
+			var refCount = new RefCountDispose(connection);
+			try
+			{
+				refCount.Increment();
+#pragma warning disable CS4014
+				Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, firstPackage, refCount, null, token).AsTask());
+#pragma warning restore CS4014
+
+				await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				refCount.Decrement();
+			}
+		}
+
+		private async Task CompleteConnectionLoopAsync(IServerConnection connection, IValueTaskServerConnection vtConn, RefCountDispose? refCount, CancellationToken token)
+		{
+			try
+			{
+				while (connection.CanRead)
+				{
+					var queryPackage = await vtConn.ReceiveValueTaskAsync(token).ConfigureAwait(false);
+					if (queryPackage == null)
+						break;
+
+					if (!connection.CanRead && refCount == null)
+					{
+						await ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, null, token).ConfigureAwait(false);
+						return;
+					}
+
+					refCount ??= new RefCountDispose(connection);
+					refCount.Increment();
+#pragma warning disable CS4014
+					Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, refCount, null, token).AsTask());
+#pragma warning restore CS4014
+				}
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				if (refCount != null)
+					refCount.Decrement();
+			}
+		}
+
+		private async ValueTask CompleteConnectionDisposeAsync(ValueTask procVt, IServerConnection connection)
+		{
+			try
+			{
+				await procVt.ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				connection.TryDispose();
 			}
 		}
 
@@ -271,6 +523,421 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
+		private ValueTask ProcessRawPackageFastValueTaskAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			RefCountDispose? refCount,
+			IBatchServerSession? batchSession,
+			CancellationToken token)
+		{
+			DnsMessageBase? query = null;
+			byte[]? tsigMac;
+			try
+			{
+				if (queryPackage.PreParsedMessage != null && queryPackage.PreParsedMessage.TSigOptions == null)
+				{
+					query = queryPackage.PreParsedMessage;
+				}
+				else
+				{
+					query = DnsMessageBase.CreateByFlag(queryPackage.ToArraySegment(false), TsigKeySelector, null);
+				}
+
+				query.RawPacketBytes = queryPackage.PayloadMemory;
+				tsigMac = query.TSigOptions?.Mac;
+			}
+			catch (Exception e)
+			{
+				queryPackage.ReturnPooledBuffer();
+				refCount?.Decrement();
+				OnExceptionThrownAsync(new Exception("Error parsing dns query", e));
+				return ValueTask.CompletedTask;
+			}
+
+			if (query.TSigOptions != null)
+				return CompleteRawPackageTsigAsync(connection, vtConn, queryPackage, query, tsigMac, refCount, token);
+
+			QueryReceivedEventArgs? eventArgs = null;
+			DnsMessageBase? response = null;
+			DnsRawPackage? rawResponse = null;
+			try
+			{
+				var handler = QueryReceived;
+				if (handler != null)
+				{
+					eventArgs = new QueryReceivedEventArgs(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!);
+					var queryTask = handler.RaiseAsync(this, eventArgs);
+					if (!queryTask.IsCompletedSuccessfully)
+					{
+						return CompleteRawPackageAfterHandlerAsync(
+							connection, vtConn, queryPackage, query, tsigMac, eventArgs, queryTask, refCount, token);
+					}
+				}
+
+				if (eventArgs?.RawResponsePackage != null)
+				{
+					rawResponse = eventArgs.RawResponsePackage;
+				}
+				else
+				{
+					response = eventArgs?.Response ?? query.CreateFailureResponse();
+				}
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+				response = query.CreateFailureResponse();
+				rawResponse = null;
+			}
+
+			return SendResponseAndCleanupValueTaskAsync(
+				connection, vtConn, queryPackage, query, tsigMac, response, rawResponse, refCount, batchSession, token);
+		}
+
+		private ValueTask SendResponseAndCleanupValueTaskAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			DnsMessageBase query,
+			byte[]? tsigMac,
+			DnsMessageBase? response,
+			DnsRawPackage? rawResponse,
+			RefCountDispose? refCount,
+			IBatchServerSession? batchSession,
+			CancellationToken token)
+		{
+			try
+			{
+				DnsRawPackage responsePackage;
+				byte[]? newTsigMac = null;
+				if (rawResponse != null)
+				{
+					responsePackage = rawResponse;
+				}
+				else
+				{
+					var msg = response ?? query.CreateFailureResponse();
+					responsePackage = msg.Encode(tsigMac, false, out newTsigMac);
+					response = msg;
+				}
+
+				if (responsePackage.Length <= connection.Transport.DefaultAllowedResponseSize)
+				{
+					if (newTsigMac == null
+						&& batchSession != null
+						&& batchSession.TryEnqueueSend(connection.RemoteEndPoint!, responsePackage))
+					{
+						query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+						queryPackage.ReturnPooledBuffer();
+						refCount?.Decrement();
+						return ValueTask.CompletedTask;
+					}
+
+					var sendVt = vtConn.SendValueTaskAsync(responsePackage, token);
+					if (!sendVt.IsCompletedSuccessfully)
+						return CompleteSendAndCleanupAsync(sendVt, connection, responsePackage, query, queryPackage, newTsigMac != null, refCount);
+
+					responsePackage.ReturnPooledBuffer();
+					if (newTsigMac != null)
+						connection.Dispose();
+
+					query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+					queryPackage.ReturnPooledBuffer();
+					refCount?.Decrement();
+					return ValueTask.CompletedTask;
+				}
+
+				return CompleteOversizedResponseAsync(
+					connection, vtConn, queryPackage, query, tsigMac, newTsigMac, response, responsePackage, refCount, token);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+				query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+				queryPackage.ReturnPooledBuffer();
+				refCount?.Decrement();
+				return ValueTask.CompletedTask;
+			}
+		}
+
+		private async ValueTask CompleteRawPackageTsigAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			DnsMessageBase query,
+			byte[]? tsigMac,
+			RefCountDispose? refCount,
+			CancellationToken token)
+		{
+			DnsMessageBase? response;
+			DnsRawPackage? rawResponse;
+			try
+			{
+				(response, rawResponse) = await ProcessMessageAsync(query, connection.Transport.TransportProtocol, connection.RemoteEndPoint!).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+				response = query.CreateFailureResponse();
+				rawResponse = null;
+			}
+
+			await SendResponseAndCleanupValueTaskAsync(
+				connection, vtConn, queryPackage, query, tsigMac, response, rawResponse, refCount, null, token).ConfigureAwait(false);
+		}
+
+		private async ValueTask CompleteRawPackageAfterHandlerAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			DnsMessageBase query,
+			byte[]? tsigMac,
+			QueryReceivedEventArgs eventArgs,
+			Task queryTask,
+			RefCountDispose? refCount,
+			CancellationToken token)
+		{
+			DnsMessageBase? response = null;
+			DnsRawPackage? rawResponse = null;
+			try
+			{
+				await queryTask.ConfigureAwait(false);
+				if (eventArgs.RawResponsePackage != null)
+					rawResponse = eventArgs.RawResponsePackage;
+				else
+					response = eventArgs.Response ?? query.CreateFailureResponse();
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+				response = query.CreateFailureResponse();
+				rawResponse = null;
+			}
+
+			await SendResponseAndCleanupValueTaskAsync(
+				connection, vtConn, queryPackage, query, tsigMac, response, rawResponse, refCount, null, token).ConfigureAwait(false);
+		}
+
+		private async ValueTask CompleteSendAndCleanupAsync(
+			ValueTask<bool> sendVt,
+			IServerConnection connection,
+			DnsRawPackage responsePackage,
+			DnsMessageBase query,
+			DnsReceivedRawPackage queryPackage,
+			bool closeOnTsig,
+			RefCountDispose? refCount)
+		{
+			try
+			{
+				await sendVt.ConfigureAwait(false);
+				if (closeOnTsig)
+					connection.Dispose();
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				responsePackage.ReturnPooledBuffer();
+				query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+				queryPackage.ReturnPooledBuffer();
+				refCount?.Decrement();
+			}
+		}
+
+		private async ValueTask CompleteOversizedResponseAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			DnsMessageBase query,
+			byte[]? tsigMac,
+			byte[]? newTsigMac,
+			DnsMessageBase? response,
+			DnsRawPackage responsePackage,
+			RefCountDispose? refCount,
+			CancellationToken token)
+		{
+			try
+			{
+				await SendOversizedCoreAsync(connection, vtConn, query, response, responsePackage, tsigMac, newTsigMac, token).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				query.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+				queryPackage.ReturnPooledBuffer();
+				refCount?.Decrement();
+			}
+		}
+
+		private async Task SendOversizedCoreAsync(
+			IServerConnection connection,
+			IValueTaskServerConnection? vtConn,
+			DnsMessageBase query,
+			DnsMessageBase? response,
+			DnsRawPackage responsePackage,
+			byte[]? tsigMac,
+			byte[]? newTsigMac,
+			CancellationToken token)
+		{
+			if (response != null && response.AllowMultipleResponses && connection.Transport.SupportsMultipleResponses)
+			{
+				responsePackage.ReturnPooledBuffer();
+				var isSubSequentResponse = false;
+
+				foreach (var partialResponse in response.SplitResponse())
+				{
+					responsePackage = partialResponse.Encode(tsigMac, isSubSequentResponse, out newTsigMac);
+					bool sent;
+					try
+					{
+						sent = vtConn != null
+							? await vtConn.SendValueTaskAsync(responsePackage, token).ConfigureAwait(false)
+							: await connection.SendAsync(responsePackage, token).ConfigureAwait(false);
+					}
+					finally
+					{
+						responsePackage.ReturnPooledBuffer();
+					}
+
+					if (!sent)
+						break;
+
+					isSubSequentResponse = true;
+					tsigMac = newTsigMac;
+				}
+			}
+			else if (connection.Transport.AllowTruncatedResponses)
+			{
+				if (response is DnsMessage message)
+				{
+					int maxLength = connection.Transport.DefaultAllowedResponseSize;
+					if (query.IsEDnsEnabled && message.IsEDnsEnabled)
+					{
+						maxLength = Math.Max(connection.Transport.DefaultAllowedResponseSize, (int) message.EDnsOptions!.UdpPayloadSize);
+					}
+
+					while (responsePackage.Length > maxLength)
+					{
+						if ((message.IsEDnsEnabled && (message.AdditionalRecordCount > 1)) || (!message.IsEDnsEnabled && (message.AdditionalRecordCount > 0)))
+						{
+							for (var i = message.AdditionalRecordCount - 1; i >= 0; i--)
+							{
+								if (message.AdditionalRecords[i].RecordType != RecordType.Opt)
+								{
+									message.AdditionalRecords.RemoveAt(i);
+								}
+							}
+
+							responsePackage.ReturnPooledBuffer();
+							responsePackage = message.Encode(tsigMac);
+							continue;
+						}
+
+						var savedLength = 0;
+						if (message.AuthorityRecordCount > 0)
+						{
+							for (var i = message.AuthorityRecordCount - 1; i >= 0; i--)
+							{
+								savedLength += message.AuthorityRecords[i].MaximumLength;
+								message.AuthorityRecords.RemoveAt(i);
+
+								if ((responsePackage.Length - savedLength) < maxLength)
+								{
+									break;
+								}
+							}
+
+							message.IsTruncated = true;
+
+							responsePackage.ReturnPooledBuffer();
+							responsePackage = message.Encode(tsigMac);
+							continue;
+						}
+
+						if (message.AnswerRecordCount > 0)
+						{
+							for (var i = message.AnswerRecordCount - 1; i >= 0; i--)
+							{
+								savedLength += message.AnswerRecords[i].MaximumLength;
+								message.AnswerRecords.RemoveAt(i);
+
+								if ((responsePackage.Length - savedLength) < maxLength)
+								{
+									break;
+								}
+							}
+
+							message.IsTruncated = true;
+
+							responsePackage.ReturnPooledBuffer();
+							responsePackage = message.Encode(tsigMac);
+							continue;
+						}
+
+						if (message.QuestionCount > 0)
+						{
+							for (var i = message.QuestionCount - 1; i >= 0; i--)
+							{
+								savedLength += message.Questions[i].MaximumLength;
+								message.Questions.RemoveAt(i);
+
+								if ((responsePackage.Length - savedLength) < maxLength)
+								{
+									break;
+								}
+							}
+
+							message.IsTruncated = true;
+
+							responsePackage.ReturnPooledBuffer();
+							responsePackage = message.Encode(tsigMac);
+						}
+					}
+				}
+
+				try
+				{
+					if (vtConn != null)
+						await vtConn.SendValueTaskAsync(responsePackage, token).ConfigureAwait(false);
+					else
+						await connection.SendAsync(responsePackage, token).ConfigureAwait(false);
+				}
+				finally
+				{
+					responsePackage.ReturnPooledBuffer();
+				}
+			}
+			else
+			{
+				responsePackage.ReturnPooledBuffer();
+				OnExceptionThrownAsync(new ArgumentException("The length of the serialized response is greater than 65,535 bytes"));
+
+				response = query.CreateFailureResponse();
+
+				responsePackage = response.Encode(tsigMac, false, out newTsigMac);
+				try
+				{
+					if (vtConn != null)
+						await vtConn.SendValueTaskAsync(responsePackage, token).ConfigureAwait(false);
+					else
+						await connection.SendAsync(responsePackage, token).ConfigureAwait(false);
+				}
+				finally
+				{
+					responsePackage.ReturnPooledBuffer();
+				}
+			}
+
+			if (newTsigMac != null)
+				connection.Dispose();
+		}
+
 		private async Task ProcessRawPackageAsync(IServerConnection connection, DnsReceivedRawPackage queryPackage, RefCountDispose? refCount, CancellationToken token)
 		{
 			var vtConn = connection as IValueTaskServerConnection;
@@ -337,165 +1004,15 @@ namespace ARSoft.Tools.Net.Dns
 					{
 						responsePackage.ReturnPooledBuffer();
 					}
+
+					// Since support for multiple tsig signed messages is not finished, just close connection after response to first signed query
+					if (newTsigMac != null)
+						connection.Dispose();
 				}
 				else
 				{
-					if (response != null && response.AllowMultipleResponses && connection.Transport.SupportsMultipleResponses)
-					{
-						responsePackage.ReturnPooledBuffer();
-						var isSubSequentResponse = false;
-
-						foreach (var partialResponse in response.SplitResponse())
-						{
-							responsePackage = partialResponse.Encode(tsigMac, isSubSequentResponse, out newTsigMac);
-							bool sent;
-							try
-							{
-								sent = vtConn != null
-									? await vtConn.SendValueTaskAsync(responsePackage, token)
-									: await connection.SendAsync(responsePackage, token);
-							}
-							finally
-							{
-								responsePackage.ReturnPooledBuffer();
-							}
-
-							if (!sent)
-								break;
-
-							isSubSequentResponse = true;
-							tsigMac = newTsigMac;
-						}
-					}
-					else if (connection.Transport.AllowTruncatedResponses)
-					{
-						#region Truncating
-						if (response is DnsMessage message)
-						{
-							int maxLength = connection.Transport.DefaultAllowedResponseSize;
-							if (query.IsEDnsEnabled && message.IsEDnsEnabled)
-							{
-								maxLength = Math.Max(connection.Transport.DefaultAllowedResponseSize, (int) message.EDnsOptions!.UdpPayloadSize);
-							}
-
-							while (responsePackage.Length > maxLength)
-							{
-								// First step: remove data from additional records except the opt record
-								if ((message.IsEDnsEnabled && (message.AdditionalRecordCount > 1)) || (!message.IsEDnsEnabled && (message.AdditionalRecordCount > 0)))
-								{
-									for (var i = message.AdditionalRecordCount - 1; i >= 0; i--)
-									{
-										if (message.AdditionalRecords[i].RecordType != RecordType.Opt)
-										{
-											message.AdditionalRecords.RemoveAt(i);
-										}
-									}
-
-									responsePackage.ReturnPooledBuffer();
-									responsePackage = message.Encode(tsigMac);
-									continue;
-								}
-
-								var savedLength = 0;
-								if (message.AuthorityRecordCount > 0)
-								{
-									for (var i = message.AuthorityRecordCount - 1; i >= 0; i--)
-									{
-										savedLength += message.AuthorityRecords[i].MaximumLength;
-										message.AuthorityRecords.RemoveAt(i);
-
-										if ((responsePackage.Length - savedLength) < maxLength)
-										{
-											break;
-										}
-									}
-
-									message.IsTruncated = true;
-
-									responsePackage.ReturnPooledBuffer();
-									responsePackage = message.Encode(tsigMac);
-									continue;
-								}
-
-								if (message.AnswerRecordCount > 0)
-								{
-									for (var i = message.AnswerRecordCount - 1; i >= 0; i--)
-									{
-										savedLength += message.AnswerRecords[i].MaximumLength;
-										message.AnswerRecords.RemoveAt(i);
-
-										if ((responsePackage.Length - savedLength) < maxLength)
-										{
-											break;
-										}
-									}
-
-									message.IsTruncated = true;
-
-									responsePackage.ReturnPooledBuffer();
-									responsePackage = message.Encode(tsigMac);
-									continue;
-								}
-
-								if (message.QuestionCount > 0)
-								{
-									for (var i = message.QuestionCount - 1; i >= 0; i--)
-									{
-										savedLength += message.Questions[i].MaximumLength;
-										message.Questions.RemoveAt(i);
-
-										if ((responsePackage.Length - savedLength) < maxLength)
-										{
-											break;
-										}
-									}
-
-									message.IsTruncated = true;
-
-									responsePackage.ReturnPooledBuffer();
-									responsePackage = message.Encode(tsigMac);
-								}
-							}
-						}
-						#endregion
-
-						try
-						{
-							if (vtConn != null)
-								await vtConn.SendValueTaskAsync(responsePackage, token);
-							else
-								await connection.SendAsync(responsePackage, token);
-						}
-						finally
-						{
-							responsePackage.ReturnPooledBuffer();
-						}
-					}
-					else
-					{
-						responsePackage.ReturnPooledBuffer();
-						OnExceptionThrownAsync(new ArgumentException("The length of the serialized response is greater than 65,535 bytes"));
-
-						response = query.CreateFailureResponse();
-
-						responsePackage = response.Encode(tsigMac, false, out newTsigMac);
-						try
-						{
-							if (vtConn != null)
-								await vtConn.SendValueTaskAsync(responsePackage, token);
-							else
-								await connection.SendAsync(responsePackage, token);
-						}
-						finally
-						{
-							responsePackage.ReturnPooledBuffer();
-						}
-					}
+					await SendOversizedCoreAsync(connection, vtConn, query, response, responsePackage, tsigMac, newTsigMac, token);
 				}
-
-				// Since support for multiple tsig signed messages is not finished, just close connection after response to first signed query
-				if (newTsigMac != null)
-					connection.Dispose();
 			}
 			catch (Exception ex)
 			{

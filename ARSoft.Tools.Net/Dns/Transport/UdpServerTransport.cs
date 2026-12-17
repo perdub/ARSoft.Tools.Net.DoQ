@@ -29,25 +29,34 @@ namespace ARSoft.Tools.Net.Dns;
 /// <summary>
 ///   A transport used by a server using udp communication
 /// </summary>
-public partial class UdpServerTransport : IServerTransport, IValueTaskServerTransport
+public partial class UdpServerTransport : IServerTransport, IValueTaskServerTransport, IBatchUdpServerTransport
 {
 	/// <summary>
 	///   The default port of UDP DNS communication
 	/// </summary>
 	public const int DEFAULT_PORT = 53;
 
-	private static readonly bool s_useLinuxBatchRecv = OperatingSystem.IsLinux() && Environment.Is64BitProcess;
+	private static readonly bool s_useLinuxBatch = OperatingSystem.IsLinux() && Environment.Is64BitProcess;
 	private static readonly IPEndPoint _anyIPv4 = new(IPAddress.Any, 0);
 	private static readonly IPEndPoint _anyIPv6 = new(IPAddress.IPv6Any, 0);
 
 	private readonly IPEndPoint _endpoint;
 	private readonly Socket _socket;
+	private readonly bool _isV6Socket;
+	private readonly bool _isDualModeV6;
 	private readonly ConcurrentQueue<UdpServerConnection> _connectionPool = new();
 	private readonly ConcurrentQueue<UdpServerConnection> _readyConnections = new();
 	private readonly LinuxBatchReader? _linuxBatchReader;
 	private int _connectionPoolCount;
 	private int _batchDraining;
 	private const int MaxPooledConnections = 1024;
+	private const int BatchSize = 32;
+	private const int SockAddrStorageSize = 128;
+	private const int MsgDontWait = 0x40;
+	private const ushort AfInet = 2;
+	private const ushort AfInet6 = 10;
+	private const int LinuxEIntr = 4;
+	private const int LinuxEAgain = 11;
 
 	/// <summary>
 	///   The default allowed response size if no EDNS option is set.
@@ -87,9 +96,17 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 		_endpoint = endpoint;
 		_ = timeout;
 		_socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+		_isV6Socket = endpoint.AddressFamily == AddressFamily.InterNetworkV6;
 		if (endpoint.Address.Equals(IPAddress.IPv6Any))
+		{
 			_socket.DualMode = true;
-		_linuxBatchReader = s_useLinuxBatchRecv ? new LinuxBatchReader() : null;
+			_isDualModeV6 = true;
+		}
+		else if (_isV6Socket)
+		{
+			_isDualModeV6 = _socket.DualMode;
+		}
+		_linuxBatchReader = s_useLinuxBatch ? new LinuxBatchReader() : null;
 	}
 
 	/// <summary>
@@ -126,6 +143,9 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 	private const int MaxReceivePayloadSize = ReceiveBufferSize - DnsRawPackage.LENGTH_HEADER_LENGTH;
 
 	int IValueTaskServerTransport.PreferredConcurrency => Math.Clamp(Environment.ProcessorCount, 2, 8);
+
+	IBatchServerSession? IBatchUdpServerTransport.CreateBatchSession()
+		=> s_useLinuxBatch ? new LinuxBatchSession(this) : null;
 
 	/// <summary>
 	///   Waits for a new connection and return the connection
@@ -222,13 +242,125 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 		DrainReadyQueue();
 	}
 
-	[LibraryImport("libc", EntryPoint = "recvmmsg")]
+	[LibraryImport("libc", EntryPoint = "recvmmsg", SetLastError = true)]
 	private static unsafe partial int RecvMMsg(
 		int sockfd,
 		MMsgHdr* msgvec,
 		uint vlen,
 		int flags,
 		void* timeout);
+
+	[LibraryImport("libc", EntryPoint = "sendmmsg", SetLastError = true)]
+	private static unsafe partial int SendMMsg(
+		int sockfd,
+		MMsgHdr* msgvec,
+		uint vlen,
+		int flags);
+
+	[LibraryImport("libc", EntryPoint = "sendto", SetLastError = true)]
+	private static unsafe partial nint SendTo(
+		int sockfd,
+		void* buf,
+		nuint len,
+		int flags,
+		void* destAddr,
+		uint addrLen);
+
+	private static int FillSockAddr(Span<byte> sa, bool isV6Socket, bool isDualModeV6, IPEndPoint remoteEp)
+	{
+		sa.Slice(0, 28).Clear();
+		var ip = remoteEp.Address;
+		if (!isV6Socket)
+		{
+			if (ip.AddressFamily == AddressFamily.InterNetwork)
+			{
+				BinaryPrimitives.WriteUInt16LittleEndian(sa, AfInet);
+				BinaryPrimitives.WriteUInt16BigEndian(sa.Slice(2, 2), (ushort) remoteEp.Port);
+				ip.TryWriteBytes(sa.Slice(4, 4), out _);
+				return 16;
+			}
+
+			if (ip.IsIPv4MappedToIPv6)
+			{
+				BinaryPrimitives.WriteUInt16LittleEndian(sa, AfInet);
+				BinaryPrimitives.WriteUInt16BigEndian(sa.Slice(2, 2), (ushort) remoteEp.Port);
+				ip.MapToIPv4().TryWriteBytes(sa.Slice(4, 4), out _);
+				return 16;
+			}
+
+			return 0;
+		}
+
+		BinaryPrimitives.WriteUInt16LittleEndian(sa, AfInet6);
+		BinaryPrimitives.WriteUInt16BigEndian(sa.Slice(2, 2), (ushort) remoteEp.Port);
+		if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+		{
+			ip.TryWriteBytes(sa.Slice(8, 16), out _);
+			BinaryPrimitives.WriteUInt32LittleEndian(sa.Slice(24, 4), (uint) ip.ScopeId);
+			return 28;
+		}
+
+		if (ip.AddressFamily == AddressFamily.InterNetwork && isDualModeV6)
+		{
+			sa[18] = 0xFF;
+			sa[19] = 0xFF;
+			ip.TryWriteBytes(sa.Slice(20, 4), out _);
+			return 28;
+		}
+
+		return 0;
+	}
+
+	private static unsafe bool TrySendSync(
+		Socket socket,
+		bool isV6Socket,
+		bool isDualModeV6,
+		ReadOnlySpan<byte> payload,
+		IPEndPoint remoteEp,
+		out bool sentOk)
+	{
+		sentOk = false;
+		byte* saPtr = stackalloc byte[28];
+		var saLen = FillSockAddr(new Span<byte>(saPtr, 28), isV6Socket, isDualModeV6, remoteEp);
+		if (saLen == 0)
+			return false;
+
+		var handle = socket.SafeHandle;
+		var refAdded = false;
+		try
+		{
+			handle.DangerousAddRef(ref refAdded);
+			if (handle.IsClosed || handle.IsInvalid)
+				return false;
+
+			var fd = (int) handle.DangerousGetHandle();
+			fixed (byte* payloadPtr = payload)
+			{
+				while (true)
+				{
+					var n = SendTo(fd, payloadPtr, (nuint) payload.Length, MsgDontWait, saPtr, (uint) saLen);
+					if (n >= 0)
+					{
+						sentOk = n == payload.Length;
+						return true;
+					}
+
+					var err = Marshal.GetLastPInvokeError();
+					if (err == LinuxEIntr)
+						continue;
+					if (err == LinuxEAgain)
+						return false;
+
+					return false;
+				}
+			}
+		}
+		finally
+		{
+			if (refAdded)
+				handle.DangerousRelease();
+		}
+	}
 
 	[StructLayout(LayoutKind.Sequential)]
 	private unsafe struct IoVec
@@ -261,12 +393,6 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 
 	private sealed unsafe class LinuxBatchReader
 	{
-		private const int BatchSize = 32;
-		private const int SockAddrStorageSize = 128;
-		private const int MsgDontWait = 0x40;
-		private const ushort AfInet = 2;
-		private const ushort AfInet6 = 10;
-
 		private readonly byte[] _payloadSlab;
 		private readonly byte[] _sockAddrs;
 		private readonly IoVec[] _ioVecs;
@@ -345,17 +471,10 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 			UdpServerConnection? first = null;
 			for (var i = 0; i < received; i++)
 			{
-				var len = (int) Math.Min(_msgs[i].msg_len, (uint) MaxReceivePayloadSize);
-				var remoteEp = ParseEndPoint(i, (int) _msgs[i].msg_hdr.msg_namelen);
-				if (remoteEp == null)
+				var conn = CreateConnectionFromSlot(transport, localEndpoint, i);
+				if (conn == null)
 					continue;
 
-				var buf = ArrayPool<byte>.Shared.Rent(ReceiveBufferSize);
-				BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) len);
-				_payloadSlab.AsSpan(i * MaxReceivePayloadSize, len).CopyTo(buf.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH));
-
-				var conn = transport.RentConnection();
-				conn.Reset(buf, len, remoteEp, localEndpoint);
 				if (first == null)
 					first = conn;
 				else
@@ -363,6 +482,79 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 			}
 
 			return first;
+		}
+
+		public int TryReceiveBatch(
+			UdpServerTransport transport,
+			Socket socket,
+			IPEndPoint localEndpoint,
+			Span<IServerConnection?> destination)
+		{
+			var maxRead = Math.Min(BatchSize, destination.Length);
+			if (maxRead <= 0)
+				return 0;
+
+			var handle = socket.SafeHandle;
+			var refAdded = false;
+			int received;
+			try
+			{
+				handle.DangerousAddRef(ref refAdded);
+				if (handle.IsClosed || handle.IsInvalid)
+					return 0;
+
+				var msgPtr = (MMsgHdr*) Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_msgs));
+				var resetCount = _lastCount;
+				for (var i = 0; i < resetCount; i++)
+				{
+					msgPtr[i].msg_hdr.msg_namelen = SockAddrStorageSize;
+					msgPtr[i].msg_hdr.msg_flags = 0;
+					msgPtr[i].msg_len = 0;
+				}
+
+				received = RecvMMsg((int) handle.DangerousGetHandle(), msgPtr, (uint) maxRead, MsgDontWait, null);
+			}
+			finally
+			{
+				if (refAdded)
+					handle.DangerousRelease();
+			}
+
+			if (received <= 0)
+			{
+				_lastCount = 0;
+				return 0;
+			}
+
+			_lastCount = received;
+			int outCount = 0;
+			for (var i = 0; i < received; i++)
+			{
+				var conn = CreateConnectionFromSlot(transport, localEndpoint, i);
+				if (conn != null)
+					destination[outCount++] = conn;
+			}
+
+			return outCount;
+		}
+
+		private UdpServerConnection? CreateConnectionFromSlot(
+			UdpServerTransport transport,
+			IPEndPoint localEndpoint,
+			int slotIndex)
+		{
+			var len = (int) Math.Min(_msgs[slotIndex].msg_len, (uint) MaxReceivePayloadSize);
+			var remoteEp = ParseEndPoint(slotIndex, (int) _msgs[slotIndex].msg_hdr.msg_namelen);
+			if (remoteEp == null)
+				return null;
+
+			var buf = ArrayPool<byte>.Shared.Rent(ReceiveBufferSize);
+			BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) len);
+			_payloadSlab.AsSpan(slotIndex * MaxReceivePayloadSize, len).CopyTo(buf.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH));
+
+			var conn = transport.RentConnection();
+			conn.Reset(buf, len, remoteEp, localEndpoint);
+			return conn;
 		}
 
 		private IPEndPoint? ParseEndPoint(int slotIndex, int nameLen)
@@ -401,6 +593,224 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 			}
 
 			return null;
+		}
+	}
+
+	private struct PendingSendItem
+	{
+		public IPEndPoint RemoteEndPoint;
+		public DnsRawPackage Package;
+	}
+
+	private sealed unsafe class LinuxBatchSender
+	{
+		private readonly byte[] _sockAddrs;
+		private readonly IoVec[] _ioVecs;
+		private readonly MMsgHdr[] _msgs;
+		private readonly MemoryHandle[] _pinHandles;
+
+		public LinuxBatchSender()
+		{
+			_sockAddrs = GC.AllocateUninitializedArray<byte>(BatchSize * SockAddrStorageSize, pinned: true);
+			_ioVecs = GC.AllocateUninitializedArray<IoVec>(BatchSize, pinned: true);
+			_msgs = GC.AllocateUninitializedArray<MMsgHdr>(BatchSize, pinned: true);
+			_pinHandles = new MemoryHandle[BatchSize];
+
+			fixed (byte* saPtr = _sockAddrs)
+			fixed (IoVec* iovPtr = _ioVecs)
+			fixed (MMsgHdr* msgPtr = _msgs)
+			{
+				for (var i = 0; i < BatchSize; i++)
+				{
+					msgPtr[i] = default;
+					msgPtr[i].msg_hdr.msg_name = saPtr + (i * SockAddrStorageSize);
+					msgPtr[i].msg_hdr.msg_iov = iovPtr + i;
+					msgPtr[i].msg_hdr.msg_iovlen = 1;
+				}
+			}
+		}
+
+		public int TrySendBatch(
+			Socket socket,
+			bool isV6Socket,
+			bool isDualModeV6,
+			ReadOnlySpan<PendingSendItem> items)
+		{
+			var count = items.Length;
+			if (count <= 0)
+				return 0;
+
+			var sockHandle = socket.SafeHandle;
+			var refAdded = false;
+			var pinnedCount = 0;
+			try
+			{
+				sockHandle.DangerousAddRef(ref refAdded);
+				if (sockHandle.IsClosed || sockHandle.IsInvalid)
+					return 0;
+
+				var iovPtr = (IoVec*) Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_ioVecs));
+				var msgPtr = (MMsgHdr*) Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_msgs));
+				for (var i = 0; i < count; i++)
+				{
+					ref readonly var item = ref items[i];
+					var saLen = FillSockAddr(_sockAddrs.AsSpan(i * SockAddrStorageSize, 28), isV6Socket, isDualModeV6, item.RemoteEndPoint);
+					if (saLen == 0)
+						return 0;
+
+					var mem = item.Package.PayloadMemory;
+					var mh = mem.Pin();
+					_pinHandles[pinnedCount++] = mh;
+					iovPtr[i].iov_base = mh.Pointer;
+					iovPtr[i].iov_len = (nuint) mem.Length;
+					msgPtr[i].msg_hdr.msg_namelen = (uint) saLen;
+					msgPtr[i].msg_hdr.msg_flags = 0;
+					msgPtr[i].msg_len = 0;
+				}
+
+				var fd = (int) sockHandle.DangerousGetHandle();
+				while (true)
+				{
+					var sent = SendMMsg(fd, msgPtr, (uint) count, MsgDontWait);
+					if (sent >= 0)
+						return sent;
+
+					var err = Marshal.GetLastPInvokeError();
+					if (err == LinuxEIntr)
+						continue;
+
+					return 0;
+				}
+			}
+			finally
+			{
+				for (var i = 0; i < pinnedCount; i++)
+					_pinHandles[i].Dispose();
+
+				if (refAdded)
+					sockHandle.DangerousRelease();
+			}
+		}
+	}
+
+	private sealed class LinuxBatchSession : IBatchServerSession
+	{
+		private readonly UdpServerTransport _transport;
+		private readonly LinuxBatchReader _reader = new();
+		private readonly LinuxBatchSender _sender = new();
+		private readonly PendingSendItem[] _pendingSends = new PendingSendItem[BatchSize];
+		private int _pendingCount;
+
+		public LinuxBatchSession(UdpServerTransport transport)
+		{
+			_transport = transport;
+		}
+
+		public int DrainReady(Span<IServerConnection?> destination)
+		{
+			var count = 0;
+			while (count < destination.Length && _transport._readyConnections.TryDequeue(out var ready))
+			{
+				destination[count++] = ready;
+			}
+
+			if (count == 0)
+			{
+				count = _reader.TryReceiveBatch(_transport, _transport._socket, _transport._endpoint, destination);
+			}
+
+			return count;
+		}
+
+		public bool TryEnqueueSend(IPEndPoint remoteEndpoint, DnsRawPackage package)
+		{
+			if (_pendingCount >= _pendingSends.Length)
+				return false;
+
+			_pendingSends[_pendingCount++] = new PendingSendItem
+			{
+				RemoteEndPoint = remoteEndpoint,
+				Package = package,
+			};
+			return true;
+		}
+
+		public ValueTask FlushAsync(CancellationToken token = default)
+		{
+			var count = _pendingCount;
+			if (count == 0)
+				return ValueTask.CompletedTask;
+
+			if (count == 1)
+			{
+				ref var single = ref _pendingSends[0];
+				if (!token.IsCancellationRequested
+					&& TrySendSync(_transport._socket, _transport._isV6Socket, _transport._isDualModeV6, single.Package.PayloadSpan, single.RemoteEndPoint, out _))
+				{
+					single.Package.ReturnPooledBuffer();
+					single = default;
+					_pendingCount = 0;
+					return ValueTask.CompletedTask;
+				}
+
+				return FlushRemainingAsync(0, count, token);
+			}
+
+			var sentCount = token.IsCancellationRequested
+				? 0
+				: _sender.TrySendBatch(_transport._socket, _transport._isV6Socket, _transport._isDualModeV6, _pendingSends.AsSpan(0, count));
+
+			for (var i = 0; i < sentCount; i++)
+			{
+				_pendingSends[i].Package.ReturnPooledBuffer();
+				_pendingSends[i] = default;
+			}
+
+			if (sentCount >= count)
+			{
+				_pendingCount = 0;
+				return ValueTask.CompletedTask;
+			}
+
+			return FlushRemainingAsync(sentCount, count, token);
+		}
+
+		private async ValueTask FlushRemainingAsync(int startIndex, int count, CancellationToken token)
+		{
+			try
+			{
+				for (var i = startIndex; i < count; i++)
+				{
+					var item = _pendingSends[i];
+					_pendingSends[i] = default;
+					try
+					{
+						await _transport._socket.SendToAsync(item.Package.PayloadMemory, SocketFlags.None, item.RemoteEndPoint, token).ConfigureAwait(false);
+					}
+					catch
+					{
+						// Ignore per-packet UDP send failure, matching SendValueTaskAsync behavior.
+					}
+					finally
+					{
+						item.Package.ReturnPooledBuffer();
+					}
+				}
+			}
+			finally
+			{
+				_pendingCount = 0;
+			}
+		}
+
+		public void Dispose()
+		{
+			for (var i = 0; i < _pendingCount; i++)
+			{
+				_pendingSends[i].Package?.ReturnPooledBuffer();
+				_pendingSends[i] = default;
+			}
+			_pendingCount = 0;
 		}
 	}
 
@@ -453,7 +863,18 @@ public partial class UdpServerTransport : IServerTransport, IValueTaskServerTran
 		public Task<bool> SendAsync(DnsRawPackage package, CancellationToken token = new())
 			=> SendValueTaskAsync(package, token).AsTask();
 
-		public async ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
+		public ValueTask<bool> SendValueTaskAsync(DnsRawPackage package, CancellationToken token = default)
+		{
+			if (s_useLinuxBatch && !token.IsCancellationRequested
+				&& TrySendSync(_transport._socket, _transport._isV6Socket, _transport._isDualModeV6, package.PayloadSpan, _receivedRawPackage.RemoteEndpoint, out var sent))
+			{
+				return new ValueTask<bool>(sent);
+			}
+
+			return SendAsyncSlow(package, token);
+		}
+
+		private async ValueTask<bool> SendAsyncSlow(DnsRawPackage package, CancellationToken token)
 		{
 			try
 			{

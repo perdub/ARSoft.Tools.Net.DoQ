@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace ARSoft.Tools.Net.Dns;
 
 internal interface IValueTaskClientTransport
@@ -21,6 +23,18 @@ internal interface IValueTaskServerTransport
 {
 	int PreferredConcurrency { get; }
 	ValueTask<IServerConnection?> AcceptConnectionValueTaskAsync(CancellationToken token = default);
+}
+
+internal interface IBatchUdpServerTransport : IValueTaskServerTransport
+{
+	IBatchServerSession? CreateBatchSession();
+}
+
+internal interface IBatchServerSession : IDisposable
+{
+	int DrainReady(Span<IServerConnection?> destination);
+	bool TryEnqueueSend(IPEndPoint remoteEndpoint, DnsRawPackage package);
+	ValueTask FlushAsync(CancellationToken token = default);
 }
 
 internal interface IValueTaskServerConnection
