@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -21,9 +22,17 @@ public class TransportLoopbackBenchmarks
 {
 	private static readonly IPAddress _responseIp = IPAddress.Parse("93.184.216.34");
 
+	private const int BurstSize = 64;
+	private readonly Task<DnsMessage?>[] _udpBurstTasks = new Task<DnsMessage?>[BurstSize];
+	private readonly Task<DnsMessage?>[] _udpPreEncodedBurstTasks = new Task<DnsMessage?>[BurstSize];
+	private readonly Task<DnsMessage?>[] _tcpBurstTasks = new Task<DnsMessage?>[BurstSize];
+	private readonly Task<DnsMessage?>[] _doqBurstTasks = new Task<DnsMessage?>[BurstSize];
+
 	private DomainName _queryName = null!;
 	private DnsServer _udpServer = null!;
 	private DnsClient _udpClient = null!;
+	private DnsServer _udpPreEncodedServer = null!;
+	private DnsClient _udpPreEncodedClient = null!;
 	private DnsServer _tcpServer = null!;
 	private DnsClient _tcpClient = null!;
 
@@ -47,6 +56,13 @@ public class TransportLoopbackBenchmarks
 		_udpServer.Start();
 		_udpClient = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { new UdpClientTransport(udpPort) }, disposeTransport: true, queryTimeout: 5000);
 		_udpClient.ResolveAsync(_queryName, RecordType.A).GetAwaiter().GetResult();
+
+		int udpPrePort = GetFreeUdpPort();
+		_udpPreEncodedServer = new DnsServer(new UdpServerTransport(new IPEndPoint(IPAddress.Loopback, udpPrePort)));
+		_udpPreEncodedServer.QueryReceived += OnQueryReceivedPreEncoded;
+		_udpPreEncodedServer.Start();
+		_udpPreEncodedClient = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { new UdpClientTransport(udpPrePort) }, disposeTransport: true, queryTimeout: 5000);
+		_udpPreEncodedClient.ResolveAsync(_queryName, RecordType.A).GetAwaiter().GetResult();
 
 		int tcpPort = GetFreeTcpPort();
 		_tcpServer = new DnsServer(new TcpServerTransport(new IPEndPoint(IPAddress.Loopback, tcpPort)));
@@ -104,6 +120,10 @@ public class TransportLoopbackBenchmarks
 		_udpServer.Stop();
 		((IDisposable) _udpServer).Dispose();
 
+		((IDisposable) _udpPreEncodedClient).Dispose();
+		_udpPreEncodedServer.Stop();
+		((IDisposable) _udpPreEncodedServer).Dispose();
+
 		((IDisposable) _tcpClient).Dispose();
 		_tcpServer.Stop();
 		((IDisposable) _tcpServer).Dispose();
@@ -125,6 +145,51 @@ public class TransportLoopbackBenchmarks
 		}
 
 		return Task.CompletedTask;
+	}
+
+	private static Task OnQueryReceivedPreEncoded(object sender, QueryReceivedEventArgs e)
+	{
+		if (e.Query is DnsMessage q && !q.RawPacketBytes.IsEmpty)
+		{
+			var raw = q.RawPacketBytes.Span;
+			int pos = 12;
+			while ((uint) pos < (uint) raw.Length && raw[pos] != 0)
+			{
+				pos += 1 + raw[pos];
+			}
+
+			int qEnd = pos + 5; // 0x00 + QTYPE(2) + QCLASS(2)
+			if (qEnd <= raw.Length)
+			{
+				int totalLen = qEnd + 16;
+				byte[] buf = ArrayPool<byte>.Shared.Rent(totalLen + 2);
+				Span<byte> msg = buf.AsSpan(2, totalLen);
+				raw.Slice(0, qEnd).CopyTo(msg);
+				msg[2] = (byte) (0x80 | (raw[2] & 0x01));
+				msg[3] = 0; // NoError
+				BinaryPrimitives.WriteUInt16BigEndian(msg.Slice(4, 2), 1);
+				BinaryPrimitives.WriteUInt16BigEndian(msg.Slice(6, 2), 1);
+				BinaryPrimitives.WriteUInt16BigEndian(msg.Slice(8, 2), 0);
+				BinaryPrimitives.WriteUInt16BigEndian(msg.Slice(10, 2), 0);
+
+				Span<byte> ans = msg.Slice(qEnd, 16);
+				ans[0] = 0xC0;
+				ans[1] = 0x0C;
+				ans[2] = 0;
+				ans[3] = 1; // A
+				ans[4] = 0;
+				ans[5] = 1; // IN
+				BinaryPrimitives.WriteInt32BigEndian(ans.Slice(6, 4), 60);
+				ans[10] = 0;
+				ans[11] = 4;
+				_responseIp.TryWriteBytes(ans.Slice(12, 4), out _);
+
+				e.SetPreEncodedResponse(buf, totalLen, isPooledBuffer: true);
+				return Task.CompletedTask;
+			}
+		}
+
+		return OnQueryReceived(sender, e);
 	}
 
 	[Benchmark(Baseline = true, Description = "Default 3.6.1")]
@@ -185,6 +250,75 @@ public class TransportLoopbackBenchmarks
 
 		var res = _doqClient.ResolveAsync(_queryName, RecordType.A).GetAwaiter().GetResult();
 		return res?.AnswerRecords.Count ?? 0;
+	}
+
+	[Benchmark(Baseline = true, Description = "Default 3.6.1")]
+	[BenchmarkCategory("Udp_Loopback_Burst64")]
+	public Task<int> UdpLoopbackBurst64_Default()
+		=> BaselineBridge.UdpLoopbackBurst64();
+
+	[Benchmark(Description = "Optimized fork2")]
+	[BenchmarkCategory("Udp_Loopback_Burst64")]
+	public async Task<int> UdpLoopbackBurst64_Optimized()
+	{
+		for (int i = 0; i < BurstSize; i++)
+			_udpBurstTasks[i] = _udpClient.ResolveAsync(_queryName, RecordType.A);
+
+		var results = await Task.WhenAll(_udpBurstTasks).ConfigureAwait(false);
+		int total = 0;
+		for (int i = 0; i < results.Length; i++)
+			total += results[i]?.AnswerRecords.Count ?? 0;
+		return total;
+	}
+
+	[Benchmark(Description = "Optimized fork2 (PreEncoded)")]
+	[BenchmarkCategory("Udp_Loopback_Burst64")]
+	public async Task<int> UdpLoopbackBurst64_PreEncoded()
+	{
+		for (int i = 0; i < BurstSize; i++)
+			_udpPreEncodedBurstTasks[i] = _udpPreEncodedClient.ResolveAsync(_queryName, RecordType.A);
+
+		var results = await Task.WhenAll(_udpPreEncodedBurstTasks).ConfigureAwait(false);
+		int total = 0;
+		for (int i = 0; i < results.Length; i++)
+			total += results[i]?.AnswerRecords.Count ?? 0;
+		return total;
+	}
+
+	[Benchmark(Baseline = true, Description = "Default 3.6.1")]
+	[BenchmarkCategory("Tcp_Loopback_Burst64")]
+	public Task<int> TcpLoopbackBurst64_Default()
+		=> BaselineBridge.TcpLoopbackBurst64();
+
+	[Benchmark(Description = "Optimized fork2")]
+	[BenchmarkCategory("Tcp_Loopback_Burst64")]
+	public async Task<int> TcpLoopbackBurst64_Optimized()
+	{
+		for (int i = 0; i < BurstSize; i++)
+			_tcpBurstTasks[i] = _tcpClient.ResolveAsync(_queryName, RecordType.A);
+
+		var results = await Task.WhenAll(_tcpBurstTasks).ConfigureAwait(false);
+		int total = 0;
+		for (int i = 0; i < results.Length; i++)
+			total += results[i]?.AnswerRecords.Count ?? 0;
+		return total;
+	}
+
+	[Benchmark(Description = "Optimized fork2 (DoQ)")]
+	[BenchmarkCategory("DoQ_Loopback_Burst64")]
+	public async Task<int> DoQLoopbackBurst64_Optimized()
+	{
+		if (_doqClient == null)
+			return 0;
+
+		for (int i = 0; i < BurstSize; i++)
+			_doqBurstTasks[i] = _doqClient.ResolveAsync(_queryName, RecordType.A);
+
+		var results = await Task.WhenAll(_doqBurstTasks).ConfigureAwait(false);
+		int total = 0;
+		for (int i = 0; i < results.Length; i++)
+			total += results[i]?.AnswerRecords.Count ?? 0;
+		return total;
 	}
 
 	private static int GetFreeUdpPort()

@@ -37,6 +37,8 @@ internal static class BaselineBridge
 	public static Action CleanupLoopbackTransports = null!;
 	public static Func<int> UdpLoopbackSingleQuery = null!;
 	public static Func<int> TcpLoopbackPooledQuery = null!;
+	public static Func<Task<int>> UdpLoopbackBurst64 = null!;
+	public static Func<Task<int>> TcpLoopbackBurst64 = null!;
 
 	public static void EnsureInitialized()
 	{
@@ -66,6 +68,8 @@ internal static class BaselineBridge
 			CleanupLoopbackTransports = Bind<Action>("CleanupLoopbackTransports");
 			UdpLoopbackSingleQuery = Bind<Func<int>>("UdpLoopbackSingleQuery");
 			TcpLoopbackPooledQuery = Bind<Func<int>>("TcpLoopbackPooledQuery");
+			UdpLoopbackBurst64 = Bind<Func<Task<int>>>("UdpLoopbackBurst64");
+			TcpLoopbackBurst64 = Bind<Func<Task<int>>>("TcpLoopbackBurst64");
 
 			_initialized = true;
 		}
