@@ -34,8 +34,9 @@ public class DnsRawPackage
 	/// </summary>
 	public const int LENGTH_HEADER_LENGTH = sizeof(ushort);
 
-	private readonly ArraySegment<byte> _dataWithLengthHeader;
+	private ArraySegment<byte> _dataWithLengthHeader;
 	private byte[]? _pooledBuffer;
+	private int _length;
 	private DnsMessageIdentification? _messageIdentification;
 
 	/// <summary>
@@ -57,9 +58,9 @@ public class DnsRawPackage
 	/// <summary>
 	///   Gets the length of the raw DNS package without length header
 	/// </summary>
-	public int Length { get; }
+	public int Length => _length;
 
-	private int EffectivePayloadLength => Math.Min(Length, Math.Max(0, _dataWithLengthHeader.Count - LENGTH_HEADER_LENGTH));
+	private int EffectivePayloadLength => Math.Min(_length, Math.Max(0, _dataWithLengthHeader.Count - LENGTH_HEADER_LENGTH));
 
 	internal ReadOnlySpan<byte> PayloadSpan => _dataWithLengthHeader.AsSpan(LENGTH_HEADER_LENGTH, EffectivePayloadLength);
 
@@ -85,7 +86,7 @@ public class DnsRawPackage
 		if (buffer.Length < LENGTH_HEADER_LENGTH + 12)
 			throw new ArgumentException("Buffer is too short for a DNS message.", nameof(buffer));
 
-		Length = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(0, LENGTH_HEADER_LENGTH));
+		_length = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(0, LENGTH_HEADER_LENGTH));
 		_dataWithLengthHeader = buffer;
 	}
 
@@ -96,9 +97,17 @@ public class DnsRawPackage
 
 	internal DnsRawPackage(ArraySegment<byte> data, int length, byte[]? pooledBuffer)
 	{
-		Length = length;
+		_length = length;
 		_dataWithLengthHeader = data;
 		_pooledBuffer = pooledBuffer;
+	}
+
+	internal void ResetPooled(byte[] pooledBuffer, int length)
+	{
+		_dataWithLengthHeader = new ArraySegment<byte>(pooledBuffer, 0, LENGTH_HEADER_LENGTH + length);
+		_length = length;
+		_pooledBuffer = pooledBuffer;
+		_messageIdentification = null;
 	}
 
 	internal void ReturnPooledBuffer()

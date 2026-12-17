@@ -28,15 +28,18 @@ namespace ARSoft.Tools.Net.Dns
 	{
 		internal DnsMessageBase? PreParsedMessage { get; set; }
 
+		private IPEndPoint _localEndpoint;
+		private IPEndPoint _remoteEndpoint;
+
 		/// <summary>
 		///   Gets the local endpoint, where the package was received
 		/// </summary>
-		public IPEndPoint LocalEndpoint { get; }
+		public IPEndPoint LocalEndpoint => _localEndpoint;
 
 		/// <summary>
 		///   Gets the remote endpoint, where the package originates from
 		/// </summary>
-		public IPEndPoint RemoteEndpoint { get; }
+		public IPEndPoint RemoteEndpoint => _remoteEndpoint;
 
 		/// <summary>
 		///   Creates a new instance of the DnsReceivedRawPackage class
@@ -47,15 +50,23 @@ namespace ARSoft.Tools.Net.Dns
 		public DnsReceivedRawPackage(byte[] buffer, IPEndPoint remoteEndpoint, IPEndPoint localEndpoint)
 			: base(buffer)
 		{
-			RemoteEndpoint = remoteEndpoint;
-			LocalEndpoint = localEndpoint;
+			_remoteEndpoint = remoteEndpoint;
+			_localEndpoint = localEndpoint;
 		}
 
 		internal DnsReceivedRawPackage(byte[] pooledBuffer, int length, IPEndPoint remoteEndpoint, IPEndPoint localEndpoint, bool isPooled)
 			: base(new ArraySegment<byte>(pooledBuffer, 0, LENGTH_HEADER_LENGTH + length), length, isPooled ? pooledBuffer : null)
 		{
-			RemoteEndpoint = remoteEndpoint;
-			LocalEndpoint = localEndpoint;
+			_remoteEndpoint = remoteEndpoint;
+			_localEndpoint = localEndpoint;
+		}
+
+		internal void ResetPooled(byte[] pooledBuffer, int length, IPEndPoint remoteEndpoint, IPEndPoint localEndpoint)
+		{
+			PreParsedMessage = null;
+			_remoteEndpoint = remoteEndpoint;
+			_localEndpoint = localEndpoint;
+			base.ResetPooled(pooledBuffer, length);
 		}
 	}
 }

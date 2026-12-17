@@ -87,8 +87,18 @@ namespace ARSoft.Tools.Net.Dns
 
 			_serverCancellationTokenSource = new CancellationTokenSource();
 
-			_transportTasks = _transports.Select<IServerTransport, Task>(t =>
-				Task.Run(() => ConnectionLoopAsync(t, _serverCancellationTokenSource.Token), _serverCancellationTokenSource.Token)).ToArray();
+			var tasks = new List<Task>(_transports.Length);
+			foreach (var t in _transports)
+			{
+				int workers = (t as IValueTaskServerTransport)?.PreferredConcurrency ?? 1;
+				for (int i = 0; i < workers; i++)
+				{
+					var transport = t;
+					tasks.Add(Task.Run(() => ConnectionLoopAsync(transport, _serverCancellationTokenSource.Token), _serverCancellationTokenSource.Token));
+				}
+			}
+
+			_transportTasks = tasks.ToArray();
 		}
 
 		/// <summary>
@@ -115,12 +125,15 @@ namespace ARSoft.Tools.Net.Dns
 
 		private async Task ConnectionLoopAsync(IServerTransport transport, CancellationToken token)
 		{
+			var vtTransport = transport as IValueTaskServerTransport;
 			while (!token.IsCancellationRequested)
 			{
 				IServerConnection? connection;
 				try
 				{
-					connection = await transport.AcceptConnectionAsync(token);
+					connection = vtTransport != null
+						? await vtTransport.AcceptConnectionValueTaskAsync(token).ConfigureAwait(false)
+						: await transport.AcceptConnectionAsync(token).ConfigureAwait(false);
 				}
 				catch (OperationCanceledException) when (token.IsCancellationRequested)
 				{
@@ -138,9 +151,16 @@ namespace ARSoft.Tools.Net.Dns
 				if (connection == null)
 					continue;
 
+				if (vtTransport != null)
+				{
+					_ = ProcessConnectionAsync(connection, token);
+				}
+				else
+				{
 #pragma warning disable CS4014
-				Task.Run(() => ProcessConnectionAsync(connection, token));
+					Task.Run(() => ProcessConnectionAsync(connection, token));
 #pragma warning restore CS4014
+				}
 			}
 		}
 
@@ -166,7 +186,7 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
-		private async void ProcessConnectionAsync(IServerConnection connection, CancellationToken token)
+		private async Task ProcessConnectionAsync(IServerConnection connection, CancellationToken token)
 		{
 			RefCountDispose? refCount = null;
 
@@ -186,9 +206,18 @@ namespace ARSoft.Tools.Net.Dns
 
 				var vtConn = connection as IValueTaskServerConnection;
 
-				bool initialized = vtConn != null
-					? await vtConn.InitializeValueTaskAsync(token)
-					: await connection.InitializeAsync(token);
+				bool initialized;
+				if (vtConn != null)
+				{
+					var initVt = vtConn.InitializeValueTaskAsync(token);
+					initialized = initVt.IsCompletedSuccessfully
+						? initVt.Result
+						: await initVt.ConfigureAwait(false);
+				}
+				else
+				{
+					initialized = await connection.InitializeAsync(token).ConfigureAwait(false);
+				}
 
 				if (!initialized)
 				{
@@ -197,9 +226,18 @@ namespace ARSoft.Tools.Net.Dns
 
 				while (connection.CanRead)
 				{
-					var queryPackage = vtConn != null
-						? await vtConn.ReceiveValueTaskAsync(token)
-						: await connection.ReceiveAsync(token);
+					DnsReceivedRawPackage? queryPackage;
+					if (vtConn != null)
+					{
+						var recvVt = vtConn.ReceiveValueTaskAsync(token);
+						queryPackage = recvVt.IsCompletedSuccessfully
+							? recvVt.Result
+							: await recvVt.ConfigureAwait(false);
+					}
+					else
+					{
+						queryPackage = await connection.ReceiveAsync(token).ConfigureAwait(false);
+					}
 
 					if (queryPackage == null)
 					{
@@ -208,7 +246,7 @@ namespace ARSoft.Tools.Net.Dns
 
 					if (!connection.CanRead && refCount == null)
 					{
-						await ProcessRawPackageAsync(connection, queryPackage, null, token);
+						await ProcessRawPackageAsync(connection, queryPackage, null, token).ConfigureAwait(false);
 						break;
 					}
 

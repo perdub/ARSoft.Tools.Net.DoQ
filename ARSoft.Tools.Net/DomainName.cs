@@ -388,12 +388,68 @@ namespace ARSoft.Tools.Net
 		}
 
 		private string? _toString;
+		private string? _toStringFqdn;
 
 		public string ToString(bool asAbsoluteFqdn)
 		{
-			_toString ??= String.Join(".", _labels.Select(x => x.ToMasterfileLabelRepresentation(true)));
+			if (_labels.Length == 0)
+				return asAbsoluteFqdn ? "." : String.Empty;
 
-			return (asAbsoluteFqdn ? _toString + "." : _toString);
+			if (asAbsoluteFqdn)
+				return _toStringFqdn ??= BuildDomainString(trailingDot: true);
+
+			return _toString ??= BuildDomainString(trailingDot: false);
+		}
+
+		private string BuildDomainString(bool trailingDot)
+		{
+			var labels = _labels;
+			int totalLen = labels.Length - 1 + (trailingDot ? 1 : 0);
+			bool anyEscape = false;
+
+			for (int i = 0; i < labels.Length; i++)
+			{
+				string label = labels[i];
+				if (StringExtensions.NeedsMasterfileEscaping(label.AsSpan(), encodeDots: true))
+				{
+					anyEscape = true;
+					break;
+				}
+				totalLen += label.Length;
+			}
+
+			if (!anyEscape)
+			{
+				return string.Create(totalLen, (labels, trailingDot), static (dest, state) =>
+				{
+					int pos = 0;
+					var lbls = state.labels;
+					for (int i = 0; i < lbls.Length; i++)
+					{
+						if (i > 0)
+							dest[pos++] = '.';
+						string lbl = lbls[i];
+						lbl.AsSpan().CopyTo(dest.Slice(pos, lbl.Length));
+						pos += lbl.Length;
+					}
+
+					if (state.trailingDot)
+						dest[pos] = '.';
+				});
+			}
+
+			var sb = new StringBuilder(totalLen + 8);
+			for (int i = 0; i < labels.Length; i++)
+			{
+				if (i > 0)
+					sb.Append('.');
+				sb.Append(labels[i].ToMasterfileLabelRepresentation(true));
+			}
+
+			if (trailingDot)
+				sb.Append('.');
+
+			return sb.ToString();
 		}
 
 		private int? _hashCode;

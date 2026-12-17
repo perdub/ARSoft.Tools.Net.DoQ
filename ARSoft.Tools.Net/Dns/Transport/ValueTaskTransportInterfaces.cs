@@ -17,6 +17,12 @@ internal interface IValueTaskPipelineableClientConnection : IValueTaskClientConn
 	ValueTask<DnsReceivedRawPackage?> ReceiveSingleValueTaskAsync(CancellationToken token = default);
 }
 
+internal interface IValueTaskServerTransport
+{
+	int PreferredConcurrency { get; }
+	ValueTask<IServerConnection?> AcceptConnectionValueTaskAsync(CancellationToken token = default);
+}
+
 internal interface IValueTaskServerConnection
 {
 	ValueTask<bool> InitializeValueTaskAsync(CancellationToken token = default);

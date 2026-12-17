@@ -18,6 +18,7 @@
 
 using Org.BouncyCastle.Utilities;
 using System;
+using System.Buffers;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -164,11 +165,28 @@ namespace ARSoft.Tools.Net
 			return sb.ToString();
 		}
 
+		private static readonly SearchValues<char> s_masterfileEscapeNoDot =
+			SearchValues.Create("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\"();\\\x7f");
+
+		private static readonly SearchValues<char> s_masterfileEscapeWithDot =
+			SearchValues.Create("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\"().;\\\x7f");
+
+		internal static bool NeedsMasterfileEscaping(ReadOnlySpan<char> span, bool encodeDots)
+		{
+			return !Ascii.IsValid(span)
+				|| span.ContainsAny(encodeDots ? s_masterfileEscapeWithDot : s_masterfileEscapeNoDot);
+		}
+
 		internal static string ToMasterfileLabelRepresentation(this string s, bool encodeDots = false)
 		{
 			_ = s ?? throw new ArgumentNullException(nameof(s));
 
-			StringBuilder sb = new StringBuilder();
+			if (s.Length == 0 || !NeedsMasterfileEscaping(s.AsSpan(), encodeDots))
+			{
+				return s;
+			}
+
+			StringBuilder sb = new StringBuilder(s.Length + 4);
 
 			for (var i = 0; i < s.Length; i++)
 			{
