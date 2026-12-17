@@ -18,6 +18,7 @@
 
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -29,6 +30,8 @@ namespace ARSoft.Tools.Net.Dns;
 public static class EndpointRouteBuilderExtensions
 {
 	public delegate Task<DnsMessageBase?> DnsHttpsRequestDelegate(DnsMessageBase query, HttpContext context, CancellationToken token);
+
+	public delegate Task DnsQueryReceivedDelegate(QueryReceivedEventArgs eventArgs, HttpContext context, CancellationToken token);
 
 	internal delegate Task<DnsRawPackage?> DnsRawPackageDelegate(DnsReceivedRawPackage query, HttpContext context, CancellationToken token);
 
@@ -45,6 +48,14 @@ public static class EndpointRouteBuilderExtensions
 		DnsHttpsRequestDelegate handler)
 	{
 		return endpoints.MapDnsOverHttps(pattern, (package, context, token) => HandleRequestAsync(package, context, handler, token));
+	}
+
+	public static IEndpointConventionBuilder MapDnsOverHttps(
+		this IEndpointRouteBuilder endpoints,
+		string pattern,
+		DnsQueryReceivedDelegate handler)
+	{
+		return endpoints.MapDnsOverHttps(pattern, (package, context, token) => HandleQueryReceivedAsync(package, context, handler, token));
 	}
 
 	private static async Task<DnsRawPackage?> HandleRequestAsync(DnsReceivedRawPackage content, HttpContext ctx, DnsHttpsRequestDelegate handler, CancellationToken token)
@@ -74,6 +85,41 @@ public static class EndpointRouteBuilderExtensions
 		return (dnsResponse ?? dnsQuery.CreateFailureResponse()).Encode();
 	}
 
+	private static async Task<DnsRawPackage?> HandleQueryReceivedAsync(DnsReceivedRawPackage content, HttpContext ctx, DnsQueryReceivedDelegate handler, CancellationToken token)
+	{
+		DnsMessageBase dnsQuery;
+
+		try
+		{
+			dnsQuery = DnsMessageBase.CreateByFlag(content.ToArraySegment(false), null, null);
+			dnsQuery.RawPacketBytes = content.PayloadMemory;
+		}
+		catch
+		{
+			await Results.StatusCode((int) HttpStatusCode.UnprocessableEntity).ExecuteAsync(ctx);
+			return null;
+		}
+
+		var eventArgs = new QueryReceivedEventArgs(dnsQuery, TransportProtocol.Https, content.RemoteEndpoint);
+		try
+		{
+			await handler(eventArgs, ctx, token).ConfigureAwait(false);
+		}
+		catch
+		{
+			// ignored
+		}
+		finally
+		{
+			dnsQuery.RawPacketBytes = ReadOnlyMemory<byte>.Empty;
+		}
+
+		if (eventArgs.RawResponsePackage != null)
+			return eventArgs.RawResponsePackage;
+
+		return (eventArgs.Response ?? dnsQuery.CreateFailureResponse()).Encode();
+	}
+
 	internal static IEndpointConventionBuilder MapDnsOverHttps(
 		this IEndpointRouteBuilder endpoints,
 		string pattern,
@@ -88,13 +134,12 @@ public static class EndpointRouteBuilderExtensions
 	private static async Task HandleRequestAsync(HttpContext ctx, CancellationToken token, DnsRawPackageDelegate handler)
 	{
 		string? contentType;
-		byte[]? getContent = null;
-		byte[]? postPooled = null;
+		byte[]? rentedBuffer = null;
 		int payloadLength;
 
 		try
 		{
-			if (ctx.Request.Method == HttpMethod.Get.Method)
+			if (HttpMethods.IsGet(ctx.Request.Method))
 			{
 				if (!ctx.Request.Query.TryGetValue("dns", out var queryValues) || queryValues.Count != 1)
 				{
@@ -102,21 +147,24 @@ public static class EndpointRouteBuilderExtensions
 					return;
 				}
 
+				var queryText = queryValues[0];
+				if (string.IsNullOrEmpty(queryText) || queryText.Length > 700)
+				{
+					await Results.BadRequest().ExecuteAsync(ctx);
+					return;
+				}
+
+				var maxDecodedLen = Base64Url.GetMaxDecodedLength(queryText.Length);
+				rentedBuffer = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + maxDecodedLen);
 				try
 				{
-					var queryText = queryValues[0];
-					if (string.IsNullOrEmpty(queryText))
+					if (!Base64Url.TryDecodeFromChars(queryText, rentedBuffer.AsSpan(DnsRawPackage.LENGTH_HEADER_LENGTH), out payloadLength))
 					{
 						await Results.BadRequest().ExecuteAsync(ctx);
 						return;
 					}
-
-					var requiredPadding = (4 - queryText.Length % 4) % 4;
-
-					getContent = (queryText + new string('=', requiredPadding)).FromBase64UrlString(2);
-					payloadLength = getContent.Length - DnsRawPackage.LENGTH_HEADER_LENGTH;
 				}
-				catch
+				catch (FormatException)
 				{
 					await Results.BadRequest().ExecuteAsync(ctx);
 					return;
@@ -124,14 +172,14 @@ public static class EndpointRouteBuilderExtensions
 
 				contentType = _DOH_CONTENT_TYPE;
 			}
-			else if (ctx.Request.Method == HttpMethod.Post.Method)
+			else if (HttpMethods.IsPost(ctx.Request.Method))
 			{
 				const int maxPostPayload = 510;
-				postPooled = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + maxPostPayload + 1);
+				rentedBuffer = ArrayPool<byte>.Shared.Rent(DnsRawPackage.LENGTH_HEADER_LENGTH + maxPostPayload + 1);
 				var read = 0;
 				while (read <= maxPostPayload)
 				{
-					var chunk = await ctx.Request.Body.ReadAsync(postPooled.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH + read, maxPostPayload + 1 - read), token);
+					var chunk = await ctx.Request.Body.ReadAsync(rentedBuffer.AsMemory(DnsRawPackage.LENGTH_HEADER_LENGTH + read, maxPostPayload + 1 - read), token);
 					if (chunk == 0)
 						break;
 					read += chunk;
@@ -146,7 +194,7 @@ public static class EndpointRouteBuilderExtensions
 				return;
 			}
 
-			if (contentType != _DOH_CONTENT_TYPE)
+			if (!string.Equals(contentType, _DOH_CONTENT_TYPE, StringComparison.OrdinalIgnoreCase))
 			{
 				await Results.StatusCode((int) HttpStatusCode.UnsupportedMediaType).ExecuteAsync(ctx);
 				return;
@@ -159,27 +207,15 @@ public static class EndpointRouteBuilderExtensions
 			}
 
 			var remoteEndpoint = _emptyEndPoint;
-			var localEndpoint = _emptyEndPoint;
-
 			var httpConnectionFeature = ctx.Features.Get<IHttpConnectionFeature>();
 			if (httpConnectionFeature != null)
 			{
 				remoteEndpoint = new IPEndPoint(httpConnectionFeature.RemoteIpAddress ?? IPAddress.None, httpConnectionFeature.RemotePort);
-				localEndpoint = new IPEndPoint(httpConnectionFeature.LocalIpAddress ?? IPAddress.None, httpConnectionFeature.LocalPort);
 			}
 
-			DnsReceivedRawPackage receivedPackage;
-			if (postPooled != null)
-			{
-				BinaryPrimitives.WriteUInt16BigEndian(postPooled.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
-				receivedPackage = new DnsReceivedRawPackage(postPooled, payloadLength, remoteEndpoint, localEndpoint, isPooled: true);
-				postPooled = null;
-			}
-			else
-			{
-				BinaryPrimitives.WriteUInt16BigEndian(getContent.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
-				receivedPackage = new DnsReceivedRawPackage(getContent!, remoteEndpoint, localEndpoint);
-			}
+			BinaryPrimitives.WriteUInt16BigEndian(rentedBuffer.AsSpan(0, DnsRawPackage.LENGTH_HEADER_LENGTH), (ushort) payloadLength);
+			var receivedPackage = new DnsReceivedRawPackage(rentedBuffer, payloadLength, remoteEndpoint, _emptyEndPoint, isPooled: true);
+			rentedBuffer = null;
 
 			DnsRawPackage? response = null;
 			try
@@ -206,8 +242,8 @@ public static class EndpointRouteBuilderExtensions
 		}
 		finally
 		{
-			if (postPooled != null)
-				ArrayPool<byte>.Shared.Return(postPooled);
+			if (rentedBuffer != null)
+				ArrayPool<byte>.Shared.Return(rentedBuffer);
 		}
 	}
 }

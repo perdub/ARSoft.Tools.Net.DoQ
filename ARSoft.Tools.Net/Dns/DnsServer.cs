@@ -290,14 +290,28 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
-		private async ValueTask CompleteConnectionAfterInitAsync(IServerConnection connection, IValueTaskServerConnection vtConn, ValueTask<bool> initVt, CancellationToken token)
+		private RefCountDispose? DispatchConnectionPackage(
+			IServerConnection connection,
+			IValueTaskServerConnection vtConn,
+			DnsReceivedRawPackage queryPackage,
+			RefCountDispose? refCount,
+			CancellationToken token)
+		{
+			var vt = ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, null, token);
+			if (vt.IsCompletedSuccessfully)
+				return refCount;
+
+			refCount ??= new RefCountDispose(connection);
+			refCount.Increment();
+			_ = AwaitAndDecrementRefCountAsync(vt, refCount);
+			return refCount;
+		}
+
+		private async Task AwaitAndDecrementRefCountAsync(ValueTask vt, RefCountDispose refCount)
 		{
 			try
 			{
-				if (!await initVt.ConfigureAwait(false))
-					return;
-
-				await CompleteConnectionLoopAsync(connection, vtConn, null, token).ConfigureAwait(false);
+				await vt.ConfigureAwait(false);
 			}
 			catch (Exception ex)
 			{
@@ -305,7 +319,30 @@ namespace ARSoft.Tools.Net.Dns
 			}
 			finally
 			{
-				connection.TryDispose();
+				refCount.Decrement();
+			}
+		}
+
+		private async ValueTask CompleteConnectionAfterInitAsync(IServerConnection connection, IValueTaskServerConnection vtConn, ValueTask<bool> initVt, CancellationToken token)
+		{
+			RefCountDispose? refCount = null;
+			try
+			{
+				if (!await initVt.ConfigureAwait(false))
+					return;
+
+				refCount = await CompleteConnectionLoopAsync(connection, vtConn, null, token).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				OnExceptionThrownAsync(ex);
+			}
+			finally
+			{
+				if (refCount != null)
+					refCount.Decrement();
+				else
+					connection.TryDispose();
 			}
 		}
 
@@ -323,13 +360,8 @@ namespace ARSoft.Tools.Net.Dns
 					return;
 				}
 
-				refCount ??= new RefCountDispose(connection);
-				refCount.Increment();
-#pragma warning disable CS4014
-				Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, refCount, null, token).AsTask());
-#pragma warning restore CS4014
-
-				await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
+				refCount = DispatchConnectionPackage(connection, vtConn, queryPackage, refCount, token);
+				refCount = await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
 			}
 			catch (Exception ex)
 			{
@@ -346,48 +378,11 @@ namespace ARSoft.Tools.Net.Dns
 
 		private async ValueTask CompleteMultiRequestConnectionAsync(IServerConnection connection, IValueTaskServerConnection vtConn, DnsReceivedRawPackage firstPackage, CancellationToken token)
 		{
-			var refCount = new RefCountDispose(connection);
+			RefCountDispose? refCount = null;
 			try
 			{
-				refCount.Increment();
-#pragma warning disable CS4014
-				Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, firstPackage, refCount, null, token).AsTask());
-#pragma warning restore CS4014
-
-				await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
-			}
-			catch (Exception ex)
-			{
-				OnExceptionThrownAsync(ex);
-			}
-			finally
-			{
-				refCount.Decrement();
-			}
-		}
-
-		private async Task CompleteConnectionLoopAsync(IServerConnection connection, IValueTaskServerConnection vtConn, RefCountDispose? refCount, CancellationToken token)
-		{
-			try
-			{
-				while (connection.CanRead)
-				{
-					var queryPackage = await vtConn.ReceiveValueTaskAsync(token).ConfigureAwait(false);
-					if (queryPackage == null)
-						break;
-
-					if (!connection.CanRead && refCount == null)
-					{
-						await ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, null, token).ConfigureAwait(false);
-						return;
-					}
-
-					refCount ??= new RefCountDispose(connection);
-					refCount.Increment();
-#pragma warning disable CS4014
-					Task.Run(() => ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, refCount, null, token).AsTask());
-#pragma warning restore CS4014
-				}
+				refCount = DispatchConnectionPackage(connection, vtConn, firstPackage, null, token);
+				refCount = await CompleteConnectionLoopAsync(connection, vtConn, refCount, token).ConfigureAwait(false);
 			}
 			catch (Exception ex)
 			{
@@ -397,7 +392,29 @@ namespace ARSoft.Tools.Net.Dns
 			{
 				if (refCount != null)
 					refCount.Decrement();
+				else
+					connection.TryDispose();
 			}
+		}
+
+		private async Task<RefCountDispose?> CompleteConnectionLoopAsync(IServerConnection connection, IValueTaskServerConnection vtConn, RefCountDispose? refCount, CancellationToken token)
+		{
+			while (connection.CanRead)
+			{
+				var queryPackage = await vtConn.ReceiveValueTaskAsync(token).ConfigureAwait(false);
+				if (queryPackage == null)
+					break;
+
+				if (!connection.CanRead && refCount == null)
+				{
+					await ProcessRawPackageFastValueTaskAsync(connection, vtConn, queryPackage, null, null, token).ConfigureAwait(false);
+					return null;
+				}
+
+				refCount = DispatchConnectionPackage(connection, vtConn, queryPackage, refCount, token);
+			}
+
+			return refCount;
 		}
 
 		private async ValueTask CompleteConnectionDisposeAsync(ValueTask procVt, IServerConnection connection)

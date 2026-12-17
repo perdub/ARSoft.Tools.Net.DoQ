@@ -27,7 +27,7 @@ namespace ARSoft.Tools.Net.Dns;
 ///   A abstract base transport used by a server using tcp communication
 /// </summary>
 /// <typeparam name="TTransport">The type of the implemented transport</typeparam>
-public abstract class TcpServerTransportBase<TTransport> : IServerTransport
+public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IValueTaskServerTransport
 	where TTransport : TcpServerTransportBase<TTransport>
 {
 	/// <summary>
@@ -89,16 +89,21 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport
 
 	protected abstract TcpServerConnectionBase CreateConnection(TcpClient client, CancellationToken token);
 
+	int IValueTaskServerTransport.PreferredConcurrency => Math.Clamp(Environment.ProcessorCount, 2, 8);
+
 	/// <summary>
 	///   Waits for a new connection and return the connection
 	/// </summary>
 	/// <param name="token"> The token to monitor cancellation requests </param>
 	/// <returns>A new connection to a client or null, if no connection could not be established</returns>
-	public async Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
+	public Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
+		=> AcceptConnectionValueTaskAsync(token).AsTask();
+
+	public async ValueTask<IServerConnection?> AcceptConnectionValueTaskAsync(CancellationToken token = default)
 	{
 		try
 		{
-			var client = await _tcpListener.AcceptTcpClientAsync(token);
+			var client = await _tcpListener.AcceptTcpClientAsync(token).ConfigureAwait(false);
 			client.NoDelay = true;
 			client.SendTimeout = Timeout;
 			client.ReceiveTimeout = Timeout;

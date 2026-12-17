@@ -21,7 +21,7 @@ namespace ARSoft.Tools.Net.Dns;
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("macos")]
 [SupportedOSPlatform("windows")]
-public class QuicServerTransport : IServerTransport
+public class QuicServerTransport : IServerTransport, IValueTaskServerTransport
 {
 	/// <summary>
 	///   The default UDP port for DoQ communication (RFC 9250 Section 4.1.1).
@@ -215,7 +215,7 @@ public class QuicServerTransport : IServerTransport
 					break;
 				}
 
-				_ = Task.Run(() => HandleStreamAsync(stream, state));
+				_ = HandleStreamAsync(stream, state);
 			}
 		}
 		catch
@@ -568,7 +568,23 @@ public class QuicServerTransport : IServerTransport
 		await SafeDisposeConnectionAsync(connection).ConfigureAwait(false);
 	}
 
-	public async Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
+	int IValueTaskServerTransport.PreferredConcurrency => Math.Clamp(Environment.ProcessorCount, 2, 8);
+
+	public Task<IServerConnection?> AcceptConnectionAsync(CancellationToken token = default)
+		=> AcceptConnectionValueTaskAsync(token).AsTask();
+
+	public ValueTask<IServerConnection?> AcceptConnectionValueTaskAsync(CancellationToken token = default)
+	{
+		if (Volatile.Read(ref _closed) != 0)
+			return default;
+
+		if (_connectionQueue.Reader.TryRead(out var ready))
+			return new ValueTask<IServerConnection?>(ready);
+
+		return AcceptConnectionSlowAsync(token);
+	}
+
+	private async ValueTask<IServerConnection?> AcceptConnectionSlowAsync(CancellationToken token)
 	{
 		if (Volatile.Read(ref _closed) != 0)
 			return null;
