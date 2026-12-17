@@ -488,12 +488,9 @@ namespace ARSoft.Tools.Net.Dns
 
 			if (questionCount > 0)
 			{
-				var targetQuestions = ReuseQuestionList;
+				var targetQuestions = GetOrPrepareQuestionList(questionCount);
 				if (targetQuestions != null)
 				{
-					if (targetQuestions.Count > 0)
-						targetQuestions.Clear();
-					targetQuestions.EnsureCapacity(questionCount);
 					for (var i = 0; i < questionCount; i++)
 					{
 						targetQuestions.Add(DnsQuestion.Parse(span, ref currentPosition));
@@ -518,10 +515,17 @@ namespace ARSoft.Tools.Net.Dns
 
 			if (additionalRecordCount > 0)
 			{
-				var add = AdditionalRecords;
-				if (add.Count > 0)
-					add.Clear();
-				add.EnsureCapacity(additionalRecordCount);
+				var add = _additionalRecords;
+				if (add == null)
+				{
+					add = _additionalRecords = new List<DnsRecordBase>(additionalRecordCount);
+				}
+				else
+				{
+					if (add.Count > 0)
+						add.Clear();
+					add.EnsureCapacity(additionalRecordCount);
+				}
 				ParseRecordSectionIntoSpan(add, span, ref currentPosition, additionalRecordCount, ref dataList, segment);
 				if (add.Count > 0 && add[^1].RecordType == RecordType.TSig)
 				{
@@ -546,10 +550,17 @@ namespace ARSoft.Tools.Net.Dns
 			ParseAuthoritySection(data, ref currentPosition, authorityRecordCount);
 			if (additionalRecordCount > 0)
 			{
-				var add = AdditionalRecords;
-				if (add.Count > 0)
-					add.Clear();
-				add.EnsureCapacity(additionalRecordCount);
+				var add = _additionalRecords;
+				if (add == null)
+				{
+					add = _additionalRecords = new List<DnsRecordBase>(additionalRecordCount);
+				}
+				else
+				{
+					if (add.Count > 0)
+						add.Clear();
+					add.EnsureCapacity(additionalRecordCount);
+				}
 				ParseRecordSectionInto(add, data, ref currentPosition, additionalRecordCount);
 				ValidateTrailingTSig(data, tsigKeySelector, originalMac);
 			}
@@ -620,19 +631,16 @@ namespace ARSoft.Tools.Net.Dns
 			currentPosition += 12;
 		}
 
-		internal virtual List<DnsQuestion>? ReuseQuestionList => null;
+		internal virtual List<DnsQuestion>? GetOrPrepareQuestionList(int capacity) => null;
 
 		protected void ParseQuestionSection(IList<byte> data, ref int currentPosition, int recordCount)
 		{
 			if (recordCount == 0)
 				return;
 
-			var targetList = ReuseQuestionList;
+			var targetList = GetOrPrepareQuestionList(recordCount);
 			if (targetList != null)
 			{
-				if (targetList.Count > 0)
-					targetList.Clear();
-				targetList.EnsureCapacity(recordCount);
 				for (var i = 0; i < recordCount; i++)
 				{
 					targetList.Add(DnsQuestion.Parse(data, ref currentPosition));

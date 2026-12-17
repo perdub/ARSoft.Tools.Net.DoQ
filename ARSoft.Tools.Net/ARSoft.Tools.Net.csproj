@@ -8,6 +8,7 @@
     <BaseIntermediateOutputPath></BaseIntermediateOutputPath>
     <DocumentationFile>..\bin\$(Configuration)\net9.0\ARSoft.Tools.Net.xml</DocumentationFile>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Title>ARSoft.Tools.Net - C#/.Net DNS client/server, SPF and SenderID Library</Title>
     <Authors>Alexander Reinert, perdub</Authors>
     <Description>This project contains a complete managed .Net DNS and DNSSEC client, a DNS server and SPF and SenderID validation.</Description>

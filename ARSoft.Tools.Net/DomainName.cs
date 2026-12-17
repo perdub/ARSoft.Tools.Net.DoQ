@@ -388,17 +388,14 @@ namespace ARSoft.Tools.Net
 		}
 
 		private string? _toString;
-		private string? _toStringFqdn;
 
 		public string ToString(bool asAbsoluteFqdn)
 		{
 			if (_labels.Length == 0)
 				return asAbsoluteFqdn ? "." : String.Empty;
 
-			if (asAbsoluteFqdn)
-				return _toStringFqdn ??= BuildDomainString(trailingDot: true);
-
-			return _toString ??= BuildDomainString(trailingDot: false);
+			var str = _toString ??= BuildDomainString(trailingDot: false);
+			return asAbsoluteFqdn ? str + "." : str;
 		}
 
 		private string BuildDomainString(bool trailingDot)

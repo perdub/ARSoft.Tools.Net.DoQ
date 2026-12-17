@@ -48,7 +48,16 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	internal List<DnsRecordBase>? RawAnswerRecords => _answerRecords;
 	internal List<DnsRecordBase>? RawAuthorityRecords => _authorityRecords;
 
-	internal override List<DnsQuestion>? ReuseQuestionList => Questions;
+	internal override List<DnsQuestion>? GetOrPrepareQuestionList(int capacity)
+	{
+		if (_questions == null)
+			return _questions = new List<DnsQuestion>(capacity);
+
+		if (_questions.Count > 0)
+			_questions.Clear();
+		_questions.EnsureCapacity(capacity);
+		return _questions;
+	}
 	/// <summary>
 	///   Gets or sets the Operation Code (OPCODE)
 	/// </summary>
@@ -89,10 +98,8 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	{
 		if (recordCount > 0)
 		{
-			if (AnswerRecords.Count > 0)
-				AnswerRecords.Clear();
-			AnswerRecords.EnsureCapacity(recordCount);
-			ParseRecordSectionInto(AnswerRecords, data, ref currentPosition, recordCount);
+			var list = PrepareSectionList(ref _answerRecords, recordCount);
+			ParseRecordSectionInto(list, data, ref currentPosition, recordCount);
 		}
 	}
 
@@ -100,10 +107,8 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	{
 		if (recordCount > 0)
 		{
-			if (AnswerRecords.Count > 0)
-				AnswerRecords.Clear();
-			AnswerRecords.EnsureCapacity(recordCount);
-			ParseRecordSectionIntoSpan(AnswerRecords, data, ref currentPosition, recordCount, ref lazyDataList, segment);
+			var list = PrepareSectionList(ref _answerRecords, recordCount);
+			ParseRecordSectionIntoSpan(list, data, ref currentPosition, recordCount, ref lazyDataList, segment);
 		}
 	}
 
@@ -111,10 +116,8 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	{
 		if (recordCount > 0)
 		{
-			if (AuthorityRecords.Count > 0)
-				AuthorityRecords.Clear();
-			AuthorityRecords.EnsureCapacity(recordCount);
-			ParseRecordSectionInto(AuthorityRecords, data, ref currentPosition, recordCount);
+			var list = PrepareSectionList(ref _authorityRecords, recordCount);
+			ParseRecordSectionInto(list, data, ref currentPosition, recordCount);
 		}
 	}
 
@@ -122,11 +125,20 @@ public abstract class DnsRecordMessageBase : DnsMessageBase
 	{
 		if (recordCount > 0)
 		{
-			if (AuthorityRecords.Count > 0)
-				AuthorityRecords.Clear();
-			AuthorityRecords.EnsureCapacity(recordCount);
-			ParseRecordSectionIntoSpan(AuthorityRecords, data, ref currentPosition, recordCount, ref lazyDataList, segment);
+			var list = PrepareSectionList(ref _authorityRecords, recordCount);
+			ParseRecordSectionIntoSpan(list, data, ref currentPosition, recordCount, ref lazyDataList, segment);
 		}
+	}
+
+	private static List<DnsRecordBase> PrepareSectionList(ref List<DnsRecordBase>? field, int capacity)
+	{
+		if (field == null)
+			return field = new List<DnsRecordBase>(capacity);
+
+		if (field.Count > 0)
+			field.Clear();
+		field.EnsureCapacity(capacity);
+		return field;
 	}
 
 	protected override int GetSectionsMaxLength()
