@@ -25,6 +25,11 @@ internal interface IValueTaskServerTransport
 	ValueTask<IServerConnection?> AcceptConnectionValueTaskAsync(CancellationToken token = default);
 }
 
+internal interface IServerTransportExceptionSource
+{
+	event Action<Exception>? ExceptionThrown;
+}
+
 internal interface IBatchUdpServerTransport : IValueTaskServerTransport
 {
 	IBatchServerSession? CreateBatchSession();

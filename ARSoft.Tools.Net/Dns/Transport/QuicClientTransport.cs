@@ -3,11 +3,13 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Runtime.Versioning;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -97,7 +99,7 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 			CipherSuitesPolicy = source.CipherSuitesPolicy,
 			ClientCertificateContext = source.ClientCertificateContext,
 			ClientCertificates = source.ClientCertificates,
-			EnabledSslProtocols = source.EnabledSslProtocols,
+			EnabledSslProtocols = SslProtocols.Tls13,
 			EncryptionPolicy = source.EncryptionPolicy,
 			LocalCertificateSelectionCallback = source.LocalCertificateSelectionCallback,
 			RemoteCertificateValidationCallback = source.RemoteCertificateValidationCallback,
@@ -303,8 +305,14 @@ public class QuicClientTransport : IClientTransport, IValueTaskClientTransport
 				_ = MonitorConnectionAsync(holder, connection);
 				return connection;
 			}
-			catch
+			catch (Exception ex)
 			{
+				if (!_disposed)
+				{
+					Debug.WriteLine($"[DoQ] QUIC client connect failed: {ex}");
+					Trace.TraceError($"[DoQ] QUIC client connect failed: {ex}");
+				}
+
 				if (connection != null)
 					await SafeDisposeAsync(connection).ConfigureAwait(false);
 

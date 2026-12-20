@@ -93,6 +93,12 @@ namespace ARSoft.Tools.Net.Dns
 		{
 			foreach (var transport in _transports)
 			{
+				if (transport is IServerTransportExceptionSource exceptionSource)
+				{
+					exceptionSource.ExceptionThrown -= OnExceptionThrownAsync;
+					exceptionSource.ExceptionThrown += OnExceptionThrownAsync;
+				}
+
 				transport.Bind();
 			}
 
@@ -121,6 +127,9 @@ namespace ARSoft.Tools.Net.Dns
 
 			foreach (var transport in _transports)
 			{
+				if (transport is IServerTransportExceptionSource exceptionSource)
+					exceptionSource.ExceptionThrown -= OnExceptionThrownAsync;
+
 				transport.Close();
 			}
 

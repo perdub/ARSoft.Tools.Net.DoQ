@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Runtime.Versioning;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using ARSoft.Tools.Net.Dns;
 using Xunit;
@@ -1079,5 +1080,95 @@ public class DoQProtocolComplianceTests
 		var parsedResp = DnsMessageBase.CreateByFlag(respPayload, null, null);
 		Assert.Equal(ReturnCode.NxDomain, parsedResp.ReturnCode);
 		Assert.Single(parsedResp.EDnsOptions!.Options.OfType<PaddingOption>());
+	}
+
+	[Fact]
+	public async Task ServerAndClient_ForceTls13_EvenWhenCallerSuppliesTls12Options_WithoutMutatingCallerOptions()
+	{
+		using var cert = DoQTestHelpers.CreateSelfSignedCert();
+
+		var serverSsl = DoQTestHelpers.CreateServerSslOptions(cert);
+		serverSsl.EnabledSslProtocols = SslProtocols.Tls12;
+
+		var clientSsl = DoQTestHelpers.CreateClientSslOptions();
+		clientSsl.EnabledSslProtocols = SslProtocols.Tls12;
+
+		using var serverTransport = new QuicServerTransport(new IPEndPoint(IPAddress.Loopback, 0), serverSsl);
+		using var dnsServer = new DnsServer(serverTransport);
+		dnsServer.QueryReceived += (_, e) =>
+		{
+			var resp = ((DnsMessage) e.Query).CreateResponseInstance();
+			resp.ReturnCode = ReturnCode.NoError;
+			resp.AnswerRecords.Add(new ARecord(((DnsMessage) e.Query).Questions[0].Name, 60, IPAddress.Parse("192.0.2.85")));
+			e.Response = resp;
+			return Task.CompletedTask;
+		};
+		dnsServer.Start();
+
+		// Caller SSL option objects must stay untouched
+		Assert.Equal(SslProtocols.Tls12, serverSsl.EnabledSslProtocols);
+
+		using var clientTransport = new QuicClientTransport(clientSsl, serverTransport.LocalEndPoint!.Port);
+		Assert.Equal(SslProtocols.Tls12, clientSsl.EnabledSslProtocols);
+
+		using var client = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { clientTransport }, queryTimeout: 5000);
+		var res = await client.ResolveAsync(DomainName.Parse("tls13-forced.example"), RecordType.A);
+		Assert.NotNull(res);
+		Assert.Equal(ReturnCode.NoError, res.ReturnCode);
+		Assert.Equal(IPAddress.Parse("192.0.2.85"), Assert.Single(res.AnswerRecords.OfType<ARecord>()).Address);
+	}
+
+	[Fact]
+	public async Task Server_ReportsAcceptAndHandshakeExceptions_ViaTransportEventAndDnsServerExceptionThrown()
+	{
+		using var cert = DoQTestHelpers.CreateSelfSignedCert();
+		var serverSsl = DoQTestHelpers.CreateServerSslOptions(cert);
+		// Require client cert on handshake, then connect without one so TLS handshake fails inside AcceptConnectionAsync
+		serverSsl.ClientCertificateRequired = true;
+		serverSsl.RemoteCertificateValidationCallback = (_, _, _, _) => false;
+
+		using var serverTransport = new QuicServerTransport(new IPEndPoint(IPAddress.Loopback, 0), serverSsl);
+		using var dnsServer = new DnsServer(serverTransport);
+
+		Exception? transportException = null;
+		Exception? serverException = null;
+
+		serverTransport.AcceptException += (_, e) => Interlocked.CompareExchange(ref transportException, e.Exception, null);
+		dnsServer.ExceptionThrown += (_, e) =>
+		{
+			Interlocked.CompareExchange(ref serverException, e.Exception, null);
+			return Task.CompletedTask;
+		};
+		dnsServer.QueryReceived += (_, e) =>
+		{
+			var resp = ((DnsMessage) e.Query).CreateResponseInstance();
+			resp.ReturnCode = ReturnCode.NoError;
+			e.Response = resp;
+			return Task.CompletedTask;
+		};
+		dnsServer.Start();
+
+		await Assert.ThrowsAnyAsync<Exception>(async () =>
+		{
+			await using var badConn = await DoQTestHelpers.ConnectRawAsync(serverTransport.LocalEndPoint!);
+			// Complete TLS post-handshake wait if MsQuic delays alert delivery onto first stream write
+			await using var s = await badConn.OpenOutboundStreamAsync(QuicStreamType.Bidirectional);
+			await s.WriteAsync(new byte[] { 0x00, 0x01 }, completeWrites: true);
+		});
+
+		await DoQTestHelpers.WaitUntilAsync(() =>
+			Volatile.Read(ref transportException) != null &&
+			Volatile.Read(ref serverException) != null);
+
+		Assert.NotNull(Volatile.Read(ref transportException));
+		Assert.Same(Volatile.Read(ref transportException), Volatile.Read(ref serverException));
+
+		// Even after failed handshakes, accept loop remains healthy
+		await Assert.ThrowsAnyAsync<Exception>(async () =>
+		{
+			await using var badConn2 = await DoQTestHelpers.ConnectRawAsync(serverTransport.LocalEndPoint!);
+			await using var s2 = await badConn2.OpenOutboundStreamAsync(QuicStreamType.Bidirectional);
+			await s2.WriteAsync(new byte[] { 0x00, 0x01 }, completeWrites: true);
+		});
 	}
 }

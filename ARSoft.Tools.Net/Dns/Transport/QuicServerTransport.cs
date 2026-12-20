@@ -3,11 +3,13 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Runtime.Versioning;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -21,7 +23,7 @@ namespace ARSoft.Tools.Net.Dns;
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("macos")]
 [SupportedOSPlatform("windows")]
-public class QuicServerTransport : IServerTransport, IValueTaskServerTransport
+public class QuicServerTransport : IServerTransport, IValueTaskServerTransport, IServerTransportExceptionSource
 {
 	/// <summary>
 	///   The default UDP port for DoQ communication (RFC 9250 Section 4.1.1).
@@ -47,6 +49,18 @@ public class QuicServerTransport : IServerTransport, IValueTaskServerTransport
 	private CancellationTokenSource _cts = new();
 	private Task? _acceptLoopTask;
 	private int _closed;
+	private Action<Exception>? _dnsServerExceptionHandler;
+
+	/// <summary>
+	///   Fired when an incoming QUIC connection accept or TLS/ALPN handshake fails.
+	/// </summary>
+	public event EventHandler<ExceptionEventArgs>? AcceptException;
+
+	event Action<Exception>? IServerTransportExceptionSource.ExceptionThrown
+	{
+		add => _dnsServerExceptionHandler += value;
+		remove => _dnsServerExceptionHandler -= value;
+	}
 
 	public ushort DefaultAllowedResponseSize => ushort.MaxValue;
 	public bool SupportsMultipleResponses => true;
@@ -129,7 +143,7 @@ public class QuicServerTransport : IServerTransport, IValueTaskServerTransport
 			CertificateRevocationCheckMode = source.CertificateRevocationCheckMode,
 			CipherSuitesPolicy = source.CipherSuitesPolicy,
 			ClientCertificateRequired = source.ClientCertificateRequired,
-			EnabledSslProtocols = source.EnabledSslProtocols,
+			EnabledSslProtocols = SslProtocols.Tls13,
 			EncryptionPolicy = source.EncryptionPolicy,
 			RemoteCertificateValidationCallback = source.RemoteCertificateValidationCallback,
 			ServerCertificate = source.ServerCertificate,
@@ -177,17 +191,57 @@ public class QuicServerTransport : IServerTransport, IValueTaskServerTransport
 			{
 				break;
 			}
-			catch (ObjectDisposedException)
+			catch (ObjectDisposedException) when (ct.IsCancellationRequested || Volatile.Read(ref _closed) != 0)
 			{
 				break;
 			}
-			catch
+			catch (Exception ex)
 			{
 				// Handshake / ALPN / TLS errors from individual clients must not kill the accept loop
+				if (ct.IsCancellationRequested)
+					break;
+
+				OnAcceptException(ex);
 				continue;
 			}
 
 			_ = Task.Run(() => ProcessConnectionAsync(connection));
+		}
+	}
+
+	private void OnAcceptException(Exception ex)
+	{
+		Debug.WriteLine($"[DoQ] QUIC accept/handshake failed: {ex}");
+
+		var serverHandler = _dnsServerExceptionHandler;
+		if (serverHandler != null)
+		{
+			// DnsServer.OnExceptionThrownAsync traces the error and raises DnsServer.ExceptionThrown
+			try
+			{
+				serverHandler(ex);
+			}
+			catch
+			{
+				// Accept loop must stay alive even if an ExceptionThrown subscriber throws
+			}
+		}
+		else
+		{
+			Trace.TraceError($"[DoQ] QUIC accept/handshake failed: {ex}");
+		}
+
+		var transportHandler = AcceptException;
+		if (transportHandler != null)
+		{
+			try
+			{
+				transportHandler(this, new ExceptionEventArgs(ex));
+			}
+			catch
+			{
+				// Accept loop must stay alive even if an AcceptException subscriber throws
+			}
 		}
 	}
 
