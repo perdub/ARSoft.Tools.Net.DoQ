@@ -34,14 +34,22 @@ public class HttpsClientTransport : IClientTransport, IValueTaskClientTransport
 	private readonly Uri _uri;
 
 	public HttpsClientTransport(Uri uri)
+		: this(uri, new HttpClient())
+	{
+	}
+
+	public HttpsClientTransport(Uri uri, HttpMessageHandler messageHandler, bool disposeHandler = true)
+		: this(uri, new HttpClient(messageHandler, disposeHandler))
+	{
+	}
+
+	private HttpsClientTransport(Uri uri, HttpClient client)
 	{
 		_uri = uri;
 
-		_client = new HttpClient()
-		{
-			DefaultRequestVersion = HttpVersion.Version20,
-			DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher,
-		};
+		_client = client;
+		_client.DefaultRequestVersion = HttpVersion.Version20;
+		_client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher;
 
 		_client.DefaultRequestHeaders.Accept.Clear();
 		_client.DefaultRequestHeaders.Accept.Add(_dnsMessageAcceptHeader);

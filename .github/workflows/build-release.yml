@@ -42,7 +42,8 @@ jobs:
         else
           sudo apt-get update
         fi
-        sudo apt-get install -y knot-dnsutils
+        sudo apt-get install -y knot-dnsutils knot
+        sudo systemctl stop knot || true
 
     - name: Setup .NET SDKs
       uses: actions/setup-dotnet@v4
@@ -57,6 +58,8 @@ jobs:
     - name: Test
       env:
         REQUIRE_KDIG_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        REQUIRE_KNOTD_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        REQUIRE_PYTHON_DNS_TESTS: '1'
       run: dotnet test ARSoft.Tools.Net.Tests/ARSoft.Tools.Net.Tests.csproj -c Release --no-restore --logger trx --verbosity normal
 
     - name: Upload test results
@@ -79,7 +82,7 @@ jobs:
     - name: Checkout Code
       uses: actions/checkout@v4
 
-    - name: Install libmsquic and kdig for QUIC/DNS interoperability tests
+    - name: Install libmsquic for QUIC support
       if: runner.os == 'Linux'
       run: |
         if ! ldconfig -p | grep -q libmsquic; then
@@ -89,10 +92,7 @@ jobs:
           rm packages-microsoft-prod.deb
           sudo apt-get update
           sudo apt-get install -y libmsquic
-        else
-          sudo apt-get update
         fi
-        sudo apt-get install -y knot-dnsutils
 
     - name: Setup .NET SDK
       uses: actions/setup-dotnet@v4
