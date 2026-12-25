@@ -85,8 +85,44 @@ public class TlsServerTransport : TcpServerTransportBase<TlsServerTransport>
 		protected override async Task<Stream?> GetStreamFromClientAsync(CancellationToken token)
 		{
 			var sslStream = new SslStream(Client.GetStream(), false);
-			await sslStream.AuthenticateAsServerAsync(TransportInternal.SslServerAuthenticationOptions, token);
-			return sslStream;
+			CancellationTokenSource? handshakeCts = null;
+			try
+			{
+				CancellationToken effectiveToken = token;
+				if (TransportInternal.Timeout > 0)
+				{
+					handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+					handshakeCts.CancelAfter(TransportInternal.Timeout);
+					effectiveToken = handshakeCts.Token;
+				}
+
+				await sslStream.AuthenticateAsServerAsync(TransportInternal.SslServerAuthenticationOptions, effectiveToken).ConfigureAwait(false);
+				return sslStream;
+			}
+			catch
+			{
+				sslStream.TryDispose();
+				return null;
+			}
+			finally
+			{
+				handshakeCts?.Dispose();
+			}
+		}
+
+		protected override void OnBeforeDisposeStream(Stream stream)
+		{
+			if (stream is SslStream sslStream && sslStream.IsAuthenticated && Client.Connected)
+			{
+				try
+				{
+					sslStream.ShutdownAsync().Wait(250);
+				}
+				catch
+				{
+					// ignored
+				}
+			}
 		}
 	}
 }

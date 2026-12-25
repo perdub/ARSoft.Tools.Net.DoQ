@@ -27,7 +27,7 @@ namespace ARSoft.Tools.Net.Dns;
 ///   A abstract base transport used by a server using tcp communication
 /// </summary>
 /// <typeparam name="TTransport">The type of the implemented transport</typeparam>
-public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IValueTaskServerTransport
+public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IValueTaskServerTransport, IKeepAliveServerTransport
 	where TTransport : TcpServerTransportBase<TTransport>
 {
 	/// <summary>
@@ -39,6 +39,12 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 	///   The keep alive timeout in milliseconds for waiting for subsequent queries on the same connection
 	/// </summary>
 	public int KeepAlive { get; }
+
+	/// <summary>
+	///   Gets or sets whether the server automatically includes an <c>edns-tcp-keepalive</c> option (RFC 7828)
+	///   in responses to queries that requested it, using <see cref="KeepAlive" />.
+	/// </summary>
+	public bool SendEdnsKeepAliveOption { get; set; } = true;
 
 	private readonly TcpListener _tcpListener;
 
@@ -343,10 +349,25 @@ public abstract class TcpServerTransportBase<TTransport> : IServerTransport, IVa
 		/// </summary>
 		public bool CanRead => Client.Connected;
 
+		protected virtual void OnBeforeDisposeStream(Stream stream)
+		{
+		}
+
 		public void Dispose()
 		{
 			_readCts?.TryDispose();
-			_stream?.TryDispose();
+			if (_stream != null)
+			{
+				try
+				{
+					OnBeforeDisposeStream(_stream);
+				}
+				catch
+				{
+					// ignored
+				}
+				_stream.TryDispose();
+			}
 			Client.TryDispose();
 		}
 	}

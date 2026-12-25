@@ -521,4 +521,97 @@ sys.stdin.read()
 			server.Stop();
 		}
 	}
+
+	[Fact]
+	public async Task TlsServerTransport_AutoSendsEdnsKeepAlive_AndTimesOutStalledHandshake_AndReconnectsAfterIdle()
+	{
+		var (caCert, leafCert, _, _) = CreateCaAndLeafCertificates("localhost");
+		using var caDispose = caCert;
+		using var leafDispose = leafCert;
+
+		int port = GetFreeTcpPort();
+		var serverSsl = new SslServerAuthenticationOptions
+		{
+			ServerCertificate = leafCert,
+			EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+		};
+
+		int serverAccepts = 0;
+		using var serverTransport = new TlsServerTransport(new IPEndPoint(IPAddress.Loopback, port), serverSsl, timeout: 400, keepAlive: 500);
+		using var server = new DnsServer(serverTransport);
+		server.ClientConnected += (_, _) =>
+		{
+			Interlocked.Increment(ref serverAccepts);
+			return Task.CompletedTask;
+		};
+		server.QueryReceived += (_, e) =>
+		{
+			var q = (DnsMessage) e.Query;
+			var r = q.CreateResponseInstance();
+			r.ReturnCode = ReturnCode.NoError;
+			r.AnswerRecords.Add(new ARecord(q.Questions[0].Name, 60, IPAddress.Parse("192.0.2.200")));
+
+			if (q.Questions[0].Name.Equals(DomainName.Parse("custom-ka.dot.test")) && r.IsEDnsEnabled && r.EDnsOptions != null)
+			{
+				r.EDnsOptions.Options.Add(new TcpKeepAliveOption(TimeSpan.FromMilliseconds(1200)));
+			}
+
+			e.Response = r;
+			return Task.CompletedTask;
+		};
+		server.Start();
+
+		try
+		{
+			// 1. Stalled raw TCP client (sends no TLS ClientHello) must be closed by handshake timeout
+			using (var stalledClient = new TcpClient())
+			{
+				await stalledClient.ConnectAsync(IPAddress.Loopback, port);
+				var buf = new byte[1];
+				using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+				int n = await stalledClient.GetStream().ReadAsync(buf, readCts.Token);
+				Assert.Equal(0, n);
+			}
+
+			var clientSsl = new SslClientAuthenticationOptions
+			{
+				TargetHost = "localhost",
+				RemoteCertificateValidationCallback = CreateStrictCaValidator(caCert)
+			};
+
+			using var dotTransport = new TlsClientTransport(clientSsl, port);
+			using var client = new DnsClient(new[] { IPAddress.Loopback }, new IClientTransport[] { dotTransport }, disposeTransport: false, queryTimeout: 3000);
+
+			// 2. Query without TcpKeepAliveOption -> server MUST NOT inject one
+			var noKaOpts = new DnsQueryOptions { EDnsOptions = new OptRecord(1232) };
+			var noKaResp = await client.ResolveValueTaskAsync(DomainName.Parse("noka.dot.test"), RecordType.A, options: noKaOpts);
+			Assert.NotNull(noKaResp);
+			Assert.Null(noKaResp!.EDnsOptions?.Options.OfType<TcpKeepAliveOption>().FirstOrDefault());
+
+			// 3. Query WITH empty TcpKeepAliveOption -> server auto-populates its KeepAlive (500ms)
+			var kaOpts = new DnsQueryOptions { EDnsOptions = new OptRecord(1232, new TcpKeepAliveOption()) };
+			var kaResp = await client.ResolveValueTaskAsync(DomainName.Parse("ka.dot.test"), RecordType.A, options: kaOpts);
+			Assert.NotNull(kaResp);
+			var echoedKa = Assert.Single(kaResp!.EDnsOptions!.Options.OfType<TcpKeepAliveOption>());
+			Assert.Equal(TimeSpan.FromMilliseconds(500), echoedKa.Timeout);
+
+			// 4. Handler-supplied TcpKeepAliveOption (1200ms) must NOT be overridden
+			var customKaOpts = new DnsQueryOptions { EDnsOptions = new OptRecord(1232, new TcpKeepAliveOption()) };
+			var customKaResp = await client.ResolveValueTaskAsync(DomainName.Parse("custom-ka.dot.test"), RecordType.A, options: customKaOpts);
+			Assert.NotNull(customKaResp);
+			var customEchoed = Assert.Single(customKaResp!.EDnsOptions!.Options.OfType<TcpKeepAliveOption>());
+			Assert.Equal(TimeSpan.FromMilliseconds(1200), customEchoed.Timeout);
+
+			// 5. Wait past server's 500ms KeepAlive so server closes idle TLS socket with close_notify; next query must reconnect cleanly
+			await Task.Delay(700);
+			var afterIdleResp = await client.ResolveValueTaskAsync(DomainName.Parse("after-idle.dot.test"), RecordType.A, options: noKaOpts);
+			Assert.NotNull(afterIdleResp);
+			Assert.Equal(IPAddress.Parse("192.0.2.200"), Assert.Single(afterIdleResp!.AnswerRecords.OfType<ARecord>()).Address);
+			Assert.True(Volatile.Read(ref serverAccepts) >= 2);
+		}
+		finally
+		{
+			server.Stop();
+		}
+	}
 }

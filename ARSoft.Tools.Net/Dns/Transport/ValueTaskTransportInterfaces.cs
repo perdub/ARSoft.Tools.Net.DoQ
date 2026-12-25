@@ -30,6 +30,12 @@ internal interface IServerTransportExceptionSource
 	event Action<Exception>? ExceptionThrown;
 }
 
+internal interface IKeepAliveServerTransport
+{
+	int KeepAlive { get; }
+	bool SendEdnsKeepAliveOption { get; }
+}
+
 internal interface IBatchUdpServerTransport : IValueTaskServerTransport
 {
 	IBatchServerSession? CreateBatchSession();

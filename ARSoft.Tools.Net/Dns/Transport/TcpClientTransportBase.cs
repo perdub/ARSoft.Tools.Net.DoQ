@@ -297,6 +297,17 @@ public abstract class TcpClientTransportBase<TTransport> : PipelinedClientTransp
 		public void Dispose()
 		{
 			MarkFaulty();
+			if (_stream is System.Net.Security.SslStream sslStream && sslStream.IsAuthenticated && _client.Connected)
+			{
+				try
+				{
+					sslStream.ShutdownAsync().Wait(250);
+				}
+				catch
+				{
+					// ignored
+				}
+			}
 			_stream.TryDispose();
 			_client.TryDispose();
 		}

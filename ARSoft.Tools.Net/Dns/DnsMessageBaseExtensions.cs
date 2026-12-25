@@ -20,6 +20,21 @@ namespace ARSoft.Tools.Net.Dns;
 
 internal static class DnsMessageBaseExtensions
 {
+	public static bool HasEDnsKeepAliveOption(this DnsMessageBase message)
+	{
+		var options = message.EDnsOptions?.Options;
+		if (options == null)
+			return false;
+
+		for (int i = 0; i < options.Count; i++)
+		{
+			if (options[i] is TcpKeepAliveOption)
+				return true;
+		}
+
+		return false;
+	}
+
 	public static TimeSpan? GetEDnsKeepAliveTimeout(this DnsMessageBase message)
 	{
 		var options = message.EDnsOptions?.Options;

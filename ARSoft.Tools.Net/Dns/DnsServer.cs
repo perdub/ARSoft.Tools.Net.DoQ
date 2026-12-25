@@ -714,6 +714,24 @@ namespace ARSoft.Tools.Net.Dns
 			}
 		}
 
+		private static void ApplyEdnsKeepAliveOptionIfRequested(IServerConnection connection, DnsMessageBase query, DnsMessageBase response)
+		{
+			if (query.TSigOptions != null || response.TSigOptions != null)
+				return;
+
+			if (connection.Transport is not IKeepAliveServerTransport { SendEdnsKeepAliveOption: true, KeepAlive: > 0 } keepAliveTransport)
+				return;
+
+			if (!query.HasEDnsKeepAliveOption() || !response.IsEDnsEnabled || response.EDnsOptions == null)
+				return;
+
+			if (response.HasEDnsKeepAliveOption())
+				return;
+
+			int clampedMs = Math.Min(keepAliveTransport.KeepAlive, 6553500);
+			response.EDnsOptions.Options.Add(new TcpKeepAliveOption(TimeSpan.FromMilliseconds(clampedMs)));
+		}
+
 		private ValueTask SendResponseAndCleanupValueTaskAsync(
 			IServerConnection connection,
 			IValueTaskServerConnection vtConn,
@@ -737,6 +755,7 @@ namespace ARSoft.Tools.Net.Dns
 				else
 				{
 					var msg = response ?? query.CreateFailureResponse();
+					ApplyEdnsKeepAliveOptionIfRequested(connection, query, msg);
 					responsePackage = msg.Encode(tsigMac, false, out newTsigMac);
 					response = msg;
 				}
@@ -1106,6 +1125,7 @@ namespace ARSoft.Tools.Net.Dns
 				else
 				{
 					var msg = response ?? query.CreateFailureResponse();
+					ApplyEdnsKeepAliveOptionIfRequested(connection, query, msg);
 					responsePackage = msg.Encode(tsigMac, false, out newTsigMac);
 					response = msg;
 				}
